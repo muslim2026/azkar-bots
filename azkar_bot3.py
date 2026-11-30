@@ -1,0 +1,2445 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+بوت الأذكار — بوت تلجرام بالبايثون
+====================================
+الوظائف:
+  • /start أو إضافة البوت لمجموعة: يرسل صورة الترحيب مرفقة برسالة الشرح + قائمة أزرار رئيسية، ثم يذكّر كل 5 دقائق.
+  • /jum3a أو زر «وضع الجمعة»: رسالة الصلاة على النبي ﷺ كل 5 دقائق (حرفياً كما هي).
+  • /normal أو زر «الوضع العادي»: ذكر عشوائي من الأذكار كل 5 دقائق (حرفياً كما هي).
+  • /ikhtiyar أو زر «اختيار ذكر محدد»: يختار الذكر من الأزرار فيتكرر وحده، ويختار المدة: كل 5 أو 10 أو 30 دقيقة.
+  • زر «وقت النوم😴»: تفعيل/تعطيل، وعند التفعيل يختار التوقيت GMT — يتوقف التذكير من 11 ليلاً إلى 6 صباحاً بتوقيته.
+  • زر «إيقاف مؤقت»: يوقف التذكير كلياً حتى الضغط على «استئناف التذكير».
+  • الأوامر تُقترح تلقائياً فور كتابة "/" في مربع الكتابة.
+  • عند توقف البوت وإعادة تشغيله: يستعيد المحادثات المحفوظة بإعداداتها (النمط/المدة/الإيقاف/وقت النوم) ويكمل.
+
+التشغيل:
+  BOT_TOKEN="توكنك-هنا" python azkar_bot.py
+  (التوكن من @BotFather — ملف chats_data.json وصورة azkar_start_image.png بجانب هذا الملف)
+
+المتطلبات: pip install -r requirements.txt
+"""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from datetime import time as dtime
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:   # بايثون أقدم من 3.9
+    ZoneInfo = None
+
+from telegram import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeChat,
+    ChatMember,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
+from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    ChatMemberHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+# ============================== الإعدادات ==============================
+
+# ضع توكن البوت هنا بين علامتي التنصيص، أو مرّره عبر متغير البيئة BOT_TOKEN قبل التشغيل
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+
+INTERVAL_SECONDS = 5 * 60      # فترة التذكير الافتراضية: 5 دقائق
+INTERVAL_CHOICES = (5, 10, 30)  # مدد التكرار المتاحة في /ikhtiyar (بالدقائق)
+
+# ملف حفظ المحادثات (يُنشأ تلقائياً بجانب هذا الملف) — لا تحذفه حتى يكمل التذكير بعد إعادة التشغيل
+# مجلد البيانات: بجانب هذا الملف افتراضياً (كالسابق). يمكن تغييره للتجربة عبر المتغير AZKAR_DATA_DIR.
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("AZKAR_DATA_DIR", "").strip() or SCRIPT_DIR
+DATA_FILE = os.path.join(DATA_DIR, "chats_data.json")
+
+# النسخ الاحتياطي التلقائي: مجلد بجانب ملف البيانات، نسخة كل ساعة عند تغيّر البيانات، ونحتفظ بآخر 15
+BACKUP_DIR = os.path.join(DATA_DIR, "chats_backups")
+BACKUP_KEEP = 15
+BACKUP_EVERY_HOURS = 1
+
+# نصوص أذكار الصباح والمساء: ملف منفصل بجانب هذا الملف يُملأ بعد مراجعة المصدر (انظر azkar_daily_content.json)
+CONTENT_FILE = os.path.join(DATA_DIR, "azkar_daily_content.json")
+
+# المالك: معرّفه الرقمي في تيليجرام (يمكن تغييره بالمتغير AZKAR_OWNER_ID). لوحة /owner وكل أزرارها له وحده في الخاص.
+def _parse_owner_id():
+    raw = os.environ.get("AZKAR_OWNER_ID", "").strip()
+    try:
+        return int(raw) if raw else 6515138056
+    except ValueError:
+        return 6515138056
+
+
+OWNER_ID = _parse_owner_id()
+OWNER_FILE = os.path.join(DATA_DIR, "owner_settings.json")      # صورة البداية والتسجيلات ونص البداية المعدّل
+OWNER_BACKUP_DIR = os.path.join(DATA_DIR, "owner_backups")      # نسخ سابقة من ملفات المالك والمحتوى
+
+# صورة الترحيب المرفقة برسالة /start وأول استخدام (ضعها بجانب هذا الملف بنفس الاسم)
+IMAGE_FILE = os.path.join(SCRIPT_DIR, "azkar_start_image.png")
+
+MODE_NORMAL = "normal"      # النمط العادي: ذكر من الأذكار
+MODE_JUM3A = "jum3a"        # نمط الجمعة: الصلاة على النبي ﷺ
+MODE_IKHTIYAR = "ikhtiyar"  # ذكر محدد يختاره المستخدم فيتكرر وحده
+
+SLEEP_START_HOUR = 23  # بداية وقت النوم: 11 ليلاً
+SLEEP_END_HOUR = 6     # نهاية وقت النوم: 6 صباحاً
+
+# ------------------------------------------------------------------
+# الأذكار الحرفية (النمط العادي) — كل رسالة = ذكر واحد فقط كما هو تماماً
+# ------------------------------------------------------------------
+ADHKAR = [
+    "سبحان الله ..",
+    "الحمد لله ..",
+    "لا إله إلا الله..",
+    "الله أكبر ..",
+    "سبحان الله وبحمده..",
+    "سبحان الله العظيم ..",
+    "صل على النبي ..",
+    "لا حول ولا قوة إلا بالله..",
+    "لا إله إلا الله وحده لا شريك له له الملك وله الحمد وهو على كل شيء قدير",
+]
+
+# ------------------------------------------------------------------
+# رسالة نمط الجمعة — تُرسل حرفياً كما هي كل 5 دقائق
+# ------------------------------------------------------------------
+JUM3A_TEXT = "صل على النبي ﷺ.. صل على الرسول.. أكثر من الصلاة على النبي.. يا رجل صل على النبي .. صل على النبي ولا تنس سورة الكهف .  صل على النبي يا رجل .. ما بالك سهوا عن الصلاة على النبي .. صل على النبي يا أخي"
+
+# ------------------------------------------------------------------
+# رسالة الشرح — الاستجابة التلقائية لـ /start ولإضافة البوت لمجموعة، تُرسل مرفقة بصورة الترحيب
+# ------------------------------------------------------------------
+START_MESSAGE = (
+    "السلام عليكم ورحمة الله وبركاته 🌿\n\n"
+    "أنا بوت الأذكار، مهمتي أن أذكّركم بذكر الله.\n\n"
+    "📌 كيف أعمل؟\n"
+    "• أرسل لك ذكراً تلقائياً كل 5 دقائق (الافتراضي)، ويمكنك كتابة أي مدة من دقيقة فأكثر.\n"
+    "• أضفني إلى أي مجموعة وسأرسل التذكير فيها بنفس الطريقة.\n\n"
+    "📌 أوامري (تظهر تلقائياً عند كتابة / في مربع الكتابة):\n"
+    "• /jum3a — نمط الجمعة: رسالة الصلاة على النبي ﷺ بالمدة المختارة.\n"
+    "• /normal — العودة للنمط العادي: ذكر من الأذكار بالمدة المختارة.\n"
+    "• /ikhtiyar — اختيار ذكر محدد يتكرر وحده: كل 5 أو 10 أو 30 دقيقة أو مدة تكتبها.\n"
+    "• /sabah و /masaa — أذكار الصباح والمساء.\n\n"
+    "📌 اختر مباشرة من الأزرار بالأسفل: وضع الجمعة، الوضع العادي، اختيار ذكر محدد، مدة التذكير ⏱️، وقت النوم 😴، أذكار الصباح والمساء، أو الإيقاف المؤقت.\n\n"
+    "📌 في المجموعات: كل الأوامر والأزرار للمشرفين فقط.\n\n"
+    "📌 إذا توقفتُ لأي سبب ثم اشتغلت من جديد، يستمر التذكير تلقائياً بنفس المدة المختارة.\n\n"
+    "أكثروا من ذكر الله 🌿"
+)
+
+# رسائل تأكيد تغيير النمط
+JUM3A_CONFIRM = (
+    "✅ تم تفعيل نمط الجمعة.\n"
+    "سأرسل رسالة الصلاة على النبي ﷺ {every}.\n"
+    "للعودة إلى النمط العادي أرسل /normal"
+)
+NORMAL_CONFIRM = (
+    "✅ عُدنا إلى النمط العادي.\n"
+    "سأرسل ذكراً من الأذكار {every}.\n"
+    "لتفعيل نمط الجمعة أرسل /jum3a"
+)
+
+
+def mode_confirm_text(chat_id, mode):
+    every = interval_phrase(store.get_interval(chat_id))
+    return (JUM3A_CONFIRM if mode == MODE_JUM3A else NORMAL_CONFIRM).format(every=every)
+
+
+# رسائل القوائم والتأكيدات
+IKHTIYAR_PROMPT = "🎯 اختر الذكر الذي تريد أن يتكرر وحده:"
+CHOOSE_INTERVAL_PROMPT = "⏱️ اختر المدة التي يتكرر بها هذا الذكر:"
+IKHTIYAR_DONE = (
+    "✅ تم التفعيل: «{dhikr}»\n"
+    "سيتكرر هذا الذكر وحده {every}.\n"
+    "للعودة إلى الأذكار المتنوعة أرسل /normal أو اختر «الوضع العادي» من القائمة."
+)
+SLEEP_MENU_PROMPT = (
+    "😴 وقت النوم: يتوقف التذكير تلقائياً افتراضياً من 11 ليلاً إلى 6 صباحاً حسب التوقيت الذي تختاره، "
+    "ويمكنك تحديد الساعات بنفسك.\n"
+    "اختر تفعيله أو تعطيله أو تحديد الساعات:"
+)
+SLEEP_TZ_PROMPT = "🌍 اختر دولتك من القائمة، أو اختر «GMT يدوي» لكتابة الفرق بنفسك:"
+SLEEP_ON_TEXT = (
+    "✅ تم تفعيل وقت النوم ({label}).\n"
+    "سيتوقف التذكير تلقائياً {window} بتوقيتك، ثم يستأنف بعدها من تلقاء نفسه."
+)
+INTERVAL_MENU_TEXT = "⏱️ مدة التذكير: {current}.\nاختر مدة جاهزة أو اكتب عدد الدقائق بنفسك (من 1 فما فوق، والافتراضي 5):"
+ASK_INTERVAL_TEXT = "✍️ اكتب عدد الدقائق (رقم من 1 فما فوق)، مثل 7 أو 45."
+ASK_GMT_TEXT = "✍️ اكتب فرق GMT، مثل +3 أو -5 أو +5:30."
+ASK_WINDOW_TEXT = "✍️ اكتب ساعتي النوم: من أي ساعة إلى أي ساعة (بنظام 24 ساعة)، مثل: 22 6 أو 23:30 5:30."
+SLEEP_OFF_TEXT = "✅ تم تعطيل وقت النوم — سيعود التذكير إلى العمل في كل الأوقات."
+PAUSED_TEXT = "⏸️ تم إيقاف التذكير مؤقتاً.\nلن يصلك أي ذكر حتى تضغط «استئناف التذكير» بالأسفل."
+RESUMED_TEXT = "▶️ تم استئناف التذكير — سيكمل من جديد بنفس النمط والمدة."
+
+# ------------------------------------------------------------------
+# توقيتات وقت النوم — نصوص الأزرار حرفياً كما هي
+# (نص زر GMT+3 أطول من حد نص الزر القديم في تلجرام (64 حرفاً) فقُسم زرّين متتاليين
+#  بنفس callback_data، والنص الكامل حرفي تُجمع الجزأين عند الحاجة إليه)
+# ------------------------------------------------------------------
+# زر لكل دولة وبجانبه فرق GMT. الدول وفروقها القياسية مأخوذة من قائمتك السابقة (GMT+0 إلى +3).
+# العمود الثالث: المنطقة الزمنية المسماة (IANA) فيتبدّل الفرق تلقائياً مع التوقيت الصيفي؛ None = فرق ثابت اخترته أنت.
+# (المغرب: منطقة Africa/Casablanca الحقيقية: GMT+1 معظم السنة وGMT+0 في رمضان. من أراد GMT+0 ثابتاً فزر «GMT يدوي».)
+COUNTRIES = (
+    ("موريتانيا", 0, "Africa/Nouakchott"),
+    ("المغرب", 1, "Africa/Casablanca"),
+    ("الجزائر", 1, "Africa/Algiers"),
+    ("تونس", 1, "Africa/Tunis"),
+    ("مصر", 2, "Africa/Cairo"),
+    ("السودان", 2, "Africa/Khartoum"),
+    ("ليبيا", 2, "Africa/Tripoli"),
+    ("فلسطين", 2, "Asia/Hebron"),
+    ("لبنان", 2, "Asia/Beirut"),
+    ("السعودية", 3, "Asia/Riyadh"),
+    ("العراق", 3, "Asia/Baghdad"),
+    ("الأردن", 3, "Asia/Amman"),
+    ("سوريا", 3, "Asia/Damascus"),
+    ("الكويت", 3, "Asia/Kuwait"),
+    ("قطر", 3, "Asia/Qatar"),
+    ("البحرين", 3, "Asia/Bahrain"),
+    ("اليمن", 3, "Asia/Aden"),
+    ("الصومال", 3, "Africa/Mogadishu"),
+    ("جزر القمر", 3, "Indian/Comoro"),
+)
+DST_COUNTRIES = ("مصر", "فلسطين", "لبنان")   # يتبدل فرقها صيفاً +1 تلقائياً
+AUTO_NOTE = {"مصر": "(صيفاً +3)", "فلسطين": "(صيفاً +3)", "لبنان": "(صيفاً +3)", "المغرب": "(رمضان 0)"}
+AUTO_COUNTRIES = tuple(AUTO_NOTE)
+
+def gmt_text(offset):
+    return f"GMT+{int(offset)}"
+
+
+def fmt_gmt_minutes(minutes):
+    """GMT+3 أو GMT-5 أو GMT+5:30 من عدد الدقائق."""
+    sign = "+" if minutes >= 0 else "-"
+    h, m = divmod(abs(int(minutes)), 60)
+    return f"GMT{sign}{h}" + (f":{m:02d}" if m else "")
+
+
+def make_zone_spec(index):
+    """إعداد التوقيت للدولة رقم index: منطقة مسماة (تتبدل تلقائياً) أو فرق ثابت."""
+    name, std, zone = COUNTRIES[index]
+    if zone:
+        return {"zone": zone, "std": std, "label": name}
+    return {"gmt_minutes": std * 60, "label": f"{name} {gmt_text(std)}"}
+
+
+def zone_available(spec):
+    """هل يمكن تحميل المنطقة المسماة في الإعداد؟ (الفرق اليدوي متاح دائماً)."""
+    if not isinstance(spec, dict) or not spec.get("zone"):
+        return True
+    if ZoneInfo is None:
+        return False
+    try:
+        ZoneInfo(spec["zone"])
+        return True
+    except Exception:   # noqa: BLE001 - ZoneInfoNotFoundError وغيره
+        return False
+
+
+def spec_tzinfo(spec):
+    """tzinfo للإعداد، أو None. لا رجوع صامت للفرق القياسي: إن تعذّرت المنطقة المسماة نعيد None."""
+    if not isinstance(spec, dict):
+        return None
+    if spec.get("zone"):
+        if not zone_available(spec):
+            logger.warning("منطقة زمنية غير متاحة على هذا الجهاز: %s (ثبّت tzdata: pip install tzdata)", spec["zone"])
+            return None
+        return ZoneInfo(spec["zone"])
+    try:
+        return timezone(timedelta(minutes=int(spec["gmt_minutes"])))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def spec_offset_minutes(spec, now=None):
+    tz = spec_tzinfo(spec)
+    if tz is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    off = now.astimezone(tz).utcoffset()
+    return int(off.total_seconds() // 60)
+
+
+def spec_label(spec, now=None):
+    """نص الإعداد مع الفرق الحالي، مثل: مصر GMT+3 (يتبدل تلقائياً)."""
+    if not isinstance(spec, dict):
+        return None
+    if spec.get("zone"):
+        off = spec_offset_minutes(spec, now)
+        label = f"{spec.get('label', spec['zone'])} {fmt_gmt_minutes(off)}"
+        return label + (" (يتبدل تلقائياً)" if spec.get("label") in AUTO_COUNTRIES else "")
+    return spec.get("label") or fmt_gmt_minutes(spec.get("gmt_minutes", 0))
+
+
+def parse_gmt(text):
+    """فرق GMT يدوي: +4، -5، 3، GMT+3، +5:30، بالأرقام العربية أيضاً. يعيد الدقائق أو None (المدى -12 إلى +14)."""
+    if not isinstance(text, str):
+        return None
+    t = text.strip().translate(_DIGITS).upper().replace("−", "-").replace("–", "-").replace("٫", ":").replace(".", ":")
+    t = re.sub(r"^(GMT|UTC)\s*", "", t).strip()
+    m = re.fullmatch(r"([+-])?\s*(\d{1,2})(?::(\d{2}))?", t)
+    if not m:
+        return None
+    sign = -1 if m.group(1) == "-" else 1
+    minutes = sign * (int(m.group(2)) * 60 + int(m.group(3) or 0))
+    if int(m.group(3) or 0) > 59 or not (-12 * 60 <= minutes <= 14 * 60):
+        return None
+    return minutes
+
+
+MAX_INTERVAL_MINUTES = 100000   # حد أمان عملي؛ لا حد أدنى سوى دقيقة واحدة
+
+
+def parse_minutes(text):
+    """عدد دقائق صحيح من 1 فما فوق (أرقام عربية مقبولة) أو None."""
+    if not isinstance(text, str):
+        return None
+    t = text.strip().translate(_DIGITS)
+    if not re.fullmatch(r"\d{1,6}", t):
+        return None
+    n = int(t)
+    return n if 1 <= n <= MAX_INTERVAL_MINUTES else None
+
+
+def parse_window(text):
+    """ساعتا النوم المكتوبتان (من ... إلى ...). يعيد ((س،د)،(س،د)) أو None."""
+    if not isinstance(text, str):
+        return None
+    t = text.translate(_DIGITS)
+    found = re.findall(r"\d{1,2}(?:[:.]\d{2})?", t)
+    if len(found) != 2:
+        return None
+    a, b = parse_time(found[0]), parse_time(found[1])
+    if not a or not b or a == b:
+        return None
+    return a, b
+
+# أذكار الصباح والمساء: الرمز s = الصباح، m = المساء
+DAILY_KINDS = {"s": ("morning", "أذكار الصباح", "🌅"), "m": ("evening", "أذكار المساء", "🌙")}
+DAILY_PRESETS = {
+    "s": ("05:00", "06:00", "07:00", "08:00"),
+    "m": ("16:00", "17:00", "18:00", "19:00"),
+}
+AWAIT_TIME_SECONDS = 10 * 60   # مهلة كتابة الوقت بعد الضغط على «وقت آخر»
+
+SLEEP_TIMEZONES = (
+    (0, "GMT+0 موريتانيا المغرب"),
+    (1, "GMT+1 الجزائر تونس"),
+    (2, "GMT+2 مصر (شتاء) السودان ليبيا فلسطين(شتاء) لبنان (شتاء)"),
+    (3, "GMT+3 السعودية العراق الأردن سوريا الكويت قطر البحرين",
+        "اليمن الصومال جزر القمر (ومصر وفلسطين ولبنان في الصيف)"),
+)
+
+logger = logging.getLogger("azkar_bot")
+
+
+# ============================== التخزين ==============================
+
+class ChatStore:
+    """يحفظ المحادثات المسجّلة وإعدادات كل محادثة (النمط/المدة/الإيقاف/وقت النوم) في ملف JSON."""
+
+    def __init__(self, path, backup_dir=None, keep=BACKUP_KEEP):
+        self.path = path
+        self.backup_dir = backup_dir or os.path.join(os.path.dirname(path) or ".", "chats_backups")
+        self.keep = keep
+        self.chats = {}
+        self.last_backup_at = None
+        self.last_error = None
+        self.last_save_error = None
+        self.startup_note = None
+        self.load()
+
+    @staticmethod
+    def _read_chats(path):
+        """يقرأ ملفاً ويعيد قاموس المحادثات، أو يرفع استثناءً إن كان تالفاً."""
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        chats = data.get("chats")
+        if not isinstance(chats, dict):
+            raise ValueError("بنية الملف غير صحيحة")
+        return chats
+
+    def load(self):
+        """قراءة الملف. إن كان تالفاً يُحفظ كما هو باسم جديد (لا يُحذف) وتُستعاد آخر نسخة سليمة.
+        وإن كان مفقوداً وتوجد نسخ احتياطية تُستعاد أحدثها. لا يبدأ البوت بسجل فارغ إن وُجدت نسخة سليمة."""
+        try:
+            self.chats = self._read_chats(self.path)
+            return
+        except FileNotFoundError:
+            reason = "missing"
+        except (json.JSONDecodeError, OSError, ValueError, AttributeError):
+            reason = "corrupt"
+        if reason == "corrupt":
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            saved_as = f"{self.path}.corrupt-{stamp}"
+            try:
+                os.replace(self.path, saved_as)
+                logger.warning("ملف البيانات تالف — حُفظ كما هو في %s", saved_as)
+            except OSError:
+                logger.exception("تعذّر حفظ الملف التالف")
+        restored = self.restore_latest_backup()
+        if restored:
+            logger.warning("استُعيدت المحادثات (%d) من النسخة %s", len(self.chats), restored)
+            self.startup_note = f"عند التشغيل كان ملف البيانات {'تالفاً' if reason == 'corrupt' else 'مفقوداً'} فاستُعيدت {len(self.chats)} محادثة من النسخة {os.path.basename(restored)}."
+        else:
+            self.chats = {}
+            if reason == "corrupt":
+                logger.warning("لا توجد نسخة احتياطية سليمة — سأبدأ بسجل جديد (الملف التالف محفوظ)")
+                self.startup_note = "ملف البيانات تالف ولا توجد نسخة احتياطية سليمة: بدأ البوت بسجل فارغ والملف التالف محفوظ باسم .corrupt."
+
+    # ---------- النسخ الاحتياطي ----------
+    def list_backups(self):
+        """النسخ الموجودة من الأحدث إلى الأقدم."""
+        try:
+            names = [n for n in os.listdir(self.backup_dir) if n.startswith("chats_data-") and n.endswith(".json")]
+        except OSError:
+            return []
+        return [os.path.join(self.backup_dir, n) for n in sorted(names, reverse=True)]
+
+    def latest_valid_backup(self):
+        """أحدث نسخة سليمة: (المسار، قاموس المحادثات) أو None."""
+        for path in self.list_backups():
+            try:
+                return path, self._read_chats(path)
+            except (json.JSONDecodeError, OSError, ValueError, AttributeError):
+                logger.warning("نسخة احتياطية غير سليمة: %s", path)
+        return None
+
+    def restore_latest_backup(self):
+        found = self.latest_valid_backup()
+        if not found:
+            return None
+        path, chats = found
+        self.chats = chats
+        self.save()
+        return path
+
+    def backup_now(self):
+        """نسخة احتياطية من الحالة الحالية. تُتجاهل إن كان السجل فارغاً أو لم يتغير منذ آخر نسخة.
+        تعيد مسار النسخة الجديدة أو None."""
+        self.last_error = None
+        if not self.chats:
+            return None
+        payload = json.dumps({"chats": self.chats}, ensure_ascii=False, indent=2, sort_keys=True)
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        existing = self.list_backups()
+        if existing:
+            try:
+                with open(existing[0], "rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest() == digest:
+                        return None
+            except OSError:
+                pass
+        try:
+            os.makedirs(self.backup_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            target = os.path.join(self.backup_dir, f"chats_data-{stamp}-{digest[:6]}.json")
+            fd, tmp_path = tempfile.mkstemp(dir=self.backup_dir, prefix=".bk_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp_path, target)
+            self.last_backup_at = datetime.now()
+        except OSError as exc:
+            logger.exception("فشل إنشاء النسخة الاحتياطية")
+            self.last_error = str(exc)
+            return None
+        for old in self.list_backups()[self.keep:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        return target
+
+    def save(self):
+        """حفظ آمن: كتابة في ملف مؤقت ثم استبدال الأصلي حتى لا يتلف السجل."""
+        self.last_save_error = None
+        try:
+            directory = os.path.dirname(self.path) or "."
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".chats_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"chats": self.chats}, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, self.path)
+        except OSError as exc:
+            self.last_save_error = str(exc)
+            logger.exception("فشل حفظ ملف البيانات %s", self.path)
+
+    @staticmethod
+    def key(chat_id):
+        return str(chat_id)
+
+    def register(self, chat_id, title="", chat_type="private"):
+        """يضيف المحادثة إن كانت جديدة. يعيد True إذا كانت إضافة جديدة."""
+        k = self.key(chat_id)
+        if k in self.chats:
+            return False
+        self.chats[k] = {"mode": MODE_NORMAL, "title": title, "type": chat_type}
+        self.save()
+        return True
+
+    def unregister(self, chat_id):
+        if self.chats.pop(self.key(chat_id), None) is not None:
+            self.save()
+
+    def set_mode(self, chat_id, mode):
+        """تغيير النمط يمسح الذكر المحدد فقط ويحافظ على المدة التي اختارها المستخدم (الافتراضي 5)."""
+        k = self.key(chat_id)
+        if k in self.chats:
+            info = self.chats[k]
+            info["mode"] = mode
+            info.pop("chosen", None)
+            info.setdefault("interval", 5)
+        else:
+            self.chats[k] = {"mode": mode, "title": "", "type": "unknown", "interval": 5}
+        self.save()
+
+    def get_mode(self, chat_id):
+        return self.chats.get(self.key(chat_id), {}).get("mode", MODE_NORMAL)
+
+    def set_ikhtiyar(self, chat_id, index, minutes):
+        """تفعيل الذكر المحدد: النمط + فهرس الذكر + مدة التكرار."""
+        k = self.key(chat_id)
+        if k in self.chats:
+            info = self.chats[k]
+        else:
+            info = {"title": "", "type": "unknown"}
+            self.chats[k] = info
+        info["mode"] = MODE_IKHTIYAR
+        info["chosen"] = int(index)
+        info["interval"] = int(minutes)
+        self.save()
+
+    def get_interval(self, chat_id):
+        """مدة تكرار التذكير لهذه المحادثة بالدقائق (الافتراضي 5)."""
+        minutes = self.chats.get(self.key(chat_id), {}).get("interval", INTERVAL_SECONDS // 60)
+        try:
+            minutes = int(minutes)
+        except (TypeError, ValueError):
+            minutes = INTERVAL_SECONDS // 60
+        return minutes if minutes > 0 else INTERVAL_SECONDS // 60
+
+    def set_interval(self, chat_id, minutes):
+        k = self.key(chat_id)
+        if k in self.chats:
+            self.chats[k]["interval"] = max(1, int(minutes))
+            self.save()
+
+    def is_paused(self, chat_id):
+        return bool(self.chats.get(self.key(chat_id), {}).get("paused", False))
+
+    def set_paused(self, chat_id, paused):
+        k = self.key(chat_id)
+        if k in self.chats:
+            self.chats[k]["paused"] = bool(paused)
+            self.save()
+
+    # ---------- التوقيت (مشترك للنوم والصباح والمساء) ----------
+    def set_tz(self, chat_id, spec):
+        k = self.key(chat_id)
+        if k in self.chats and isinstance(spec, dict):
+            self.chats[k]["tz"] = spec
+            self.save()
+
+    def get_tz_spec(self, chat_id, prefer="daily"):
+        """إعداد التوقيت: الحديث (tz) أولاً، ثم القديم (فرق صحيح بالساعات) حسب الأولوية."""
+        info = self.chats.get(self.key(chat_id), {})
+        if isinstance(info.get("tz"), dict):
+            return info["tz"]
+        legacy = []
+        if "daily_tz" in info:
+            legacy.append((info["daily_tz"], info.get("daily_tz_label")))
+        if "sleep_tz" in info and info.get("sleep_on"):
+            legacy.append((info["sleep_tz"], info.get("sleep_label")))
+        if prefer == "sleep":
+            legacy.reverse()
+        for off, label in legacy:
+            try:
+                off = int(off)
+            except (TypeError, ValueError):
+                continue
+            return {"gmt_minutes": off * 60, "label": label or gmt_text(off)}
+        return None
+
+    def get_tzinfo(self, chat_id, prefer="daily"):
+        return spec_tzinfo(self.get_tz_spec(chat_id, prefer))
+
+    def get_sleep_tz(self, chat_id):
+        """فرق التوقيت الحالي بالساعات إذا كان وقت النوم مفعّلاً، وإلا None."""
+        info = self.chats.get(self.key(chat_id), {})
+        if not info.get("sleep_on"):
+            return None
+        spec = self.get_tz_spec(chat_id, "sleep")
+        if spec is None:
+            return 3   # القيمة القديمة الافتراضية
+        off = spec_offset_minutes(spec)
+        return off / 60 if off is not None else 3
+
+    def set_sleep(self, chat_id, enabled, tz=3, label=None):
+        k = self.key(chat_id)
+        if k in self.chats:
+            info = self.chats[k]
+            info["sleep_on"] = bool(enabled)
+            info["sleep_tz"] = int(round(tz))
+            if label:
+                info["sleep_label"] = label
+            elif not enabled:
+                pass
+            else:
+                info.pop("sleep_label", None)
+            self.save()
+
+    def get_sleep_label(self, chat_id):
+        info = self.chats.get(self.key(chat_id), {})
+        if isinstance(info.get("tz"), dict):
+            return spec_label(info["tz"])
+        if info.get("sleep_label"):
+            return info["sleep_label"]
+        tz = self.get_sleep_tz(chat_id)
+        return None if tz is None else sleep_tz_label(int(tz))
+
+    def set_sleep_window(self, chat_id, start, end):
+        """start/end: (ساعة، دقيقة). يحفظ ساعات النوم اليدوية."""
+        k = self.key(chat_id)
+        if k in self.chats:
+            self.chats[k]["sleep_from"] = format_time(*start)
+            self.chats[k]["sleep_to"] = format_time(*end)
+            self.save()
+
+    def get_sleep_window(self, chat_id):
+        """((س،د)،(س،د)): المحفوظ أو الافتراضي 23:00 إلى 06:00."""
+        info = self.chats.get(self.key(chat_id), {})
+        a, b = parse_time(info.get("sleep_from") or ""), parse_time(info.get("sleep_to") or "")
+        if a and b and a != b:
+            return a, b
+        return (SLEEP_START_HOUR, 0), (SLEEP_END_HOUR, 0)
+
+    # ---------- أذكار الصباح والمساء ----------
+    def set_daily_tz(self, chat_id, offset, label):
+        """(قديم) فرق صحيح بالساعات. الواجهات الجديدة تستعمل set_tz."""
+        k = self.key(chat_id)
+        if k in self.chats:
+            self.chats[k]["daily_tz"] = int(offset)
+            self.chats[k]["daily_tz_label"] = label
+            self.save()
+
+    def get_daily_tz(self, chat_id):
+        """(الفرق الحالي بالساعات، النص) أو None إن لم يُختر بعد."""
+        spec = self.get_tz_spec(chat_id, "daily")
+        if spec is None:
+            return None
+        off = spec_offset_minutes(spec)
+        if off is None:
+            return None
+        return off / 60, spec_label(spec)
+
+    def get_daily(self, chat_id, kind):
+        """إعداد الصباح أو المساء: {'on': bool, 'time': 'HH:MM' أو None}."""
+        entry = self.chats.get(self.key(chat_id), {}).get("daily", {}).get(kind, {})
+        t = entry.get("time")
+        return {"on": bool(entry.get("on")) and bool(t), "time": t if parse_time(t or "") else None}
+
+    def set_daily(self, chat_id, kind, on=None, time_str=None):
+        k = self.key(chat_id)
+        if k not in self.chats:
+            return
+        daily = self.chats[k].setdefault("daily", {})
+        entry = daily.setdefault(kind, {})
+        if on is not None:
+            entry["on"] = bool(on)
+        if time_str is not None:
+            entry["time"] = time_str
+        self.save()
+
+    def all_chats(self):
+        return dict(self.chats)
+
+
+store = ChatStore(DATA_FILE, BACKUP_DIR)
+
+
+# ============================== المنطق ==============================
+
+def reminder_text(chat_id):
+    """النص المرسل حسب نمط المحادثة: ذكر عشوائي، رسالة الجمعة الحرفية، أو الذكر المحدد."""
+    mode = store.get_mode(chat_id)
+    if mode == MODE_JUM3A:
+        return JUM3A_TEXT
+    if mode == MODE_IKHTIYAR:
+        index = store.chats.get(store.key(chat_id), {}).get("chosen")
+        if isinstance(index, int) and 0 <= index < len(ADHKAR):
+            return ADHKAR[index]
+    return random.choice(ADHKAR)
+
+
+def in_window(minute_of_day, start, end):
+    """هل الدقيقة ضمن النافذة [start, end) مع العبور بعد منتصف الليل؟ start/end: (س،د)."""
+    a, b = start[0] * 60 + start[1], end[0] * 60 + end[1]
+    return a <= minute_of_day < b if a < b else (minute_of_day >= a or minute_of_day < b)
+
+
+def sleep_active(chat_id, now=None):
+    """هل وقت النوم مفعّل وهل الآن ضمن ساعات النوم (الافتراضي 23:00-06:00) بتوقيت المحادثة المختار؟"""
+    if store.get_sleep_tz(chat_id) is None:
+        return False
+    tz = store.get_tzinfo(chat_id, "sleep")
+    if tz is None:   # منطقة محفوظة تعذّر تحميلها: لا نخمّن ولا نرسل في وقت قد يكون نوماً؛ نمتنع ونسجّل تحذيراً وتبقى الإعدادات
+        logger.warning("وقت النوم مفعّل للمحادثة %s لكن منطقتها الزمنية غير متاحة: أمتنع عن إرسال التذكير (ثبّت tzdata)", chat_id)
+        return True
+    now = now or datetime.now(timezone.utc)
+    local = now.astimezone(tz)
+    start, end = store.get_sleep_window(chat_id)
+    return in_window(local.hour * 60 + local.minute, start, end)
+
+
+# ---------- أدوات أذكار الصباح والمساء ----------
+
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def parse_time(text):
+    """يحوّل نص الوقت (نظام 24 ساعة) إلى (ساعة، دقيقة) أو None. يقبل 6 و6:30 و06:30 و6.30 والأرقام العربية."""
+    if not isinstance(text, str):
+        return None
+    t = text.strip().translate(_DIGITS).replace("٫", ":").replace("：", ":").replace(".", ":")
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", t)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) is not None else 0
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour, minute
+    return None
+
+
+def format_time(hour, minute):
+    return f"{hour:02d}:{minute:02d}"
+
+
+def load_daily_items(kind):
+    """نصوص الصباح أو المساء من ملف المحتوى. تعيد قائمة فارغة إن لم يُعتمد المحتوى بعد."""
+    data = read_content_data()
+    if not isinstance(data, dict) or data.get("approved") is not True:
+        return []
+    items = data.get(DAILY_KINDS[kind][0], [])
+    good = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+            good.append(item)
+    return good
+
+
+def render_daily_item(kind, index):
+    """نص الذكر رقم index مع العدد والمصدر، أو None إن كان خارج النطاق."""
+    items = load_daily_items(kind)
+    if not (0 <= index < len(items)):
+        return None
+    item = items[index]
+    parts = [f"{DAILY_KINDS[kind][1]} ({index + 1}/{len(items)})", "", item["text"].strip()]
+    if item.get("count"):
+        parts += ["", f"التكرار: {item['count']}"]
+    if item.get("source"):
+        parts += ["", f"المصدر: {item['source']}"]
+    return "\n".join(parts)
+
+
+def sleep_window_contains(hour, chat_id=None, minute=0):
+    start, end = store.get_sleep_window(chat_id) if chat_id is not None else ((SLEEP_START_HOUR, 0), (SLEEP_END_HOUR, 0))
+    return in_window(hour * 60 + minute, start, end)
+
+
+ADMIN_STATUSES = (ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+ADMIN_CACHE_SECONDS = 60
+NOT_ADMIN_TEXT = "هذا الأمر للمشرفين فقط."
+
+
+async def is_chat_admin(update, context):
+    """في الخاص: الجميع. في المجموعات: المشرفون ومالك المجموعة فقط (والمشرف المجهول). عند تعذّر التحقق: لا."""
+    chat = update.effective_chat
+    if chat is None:
+        return False
+    if chat.type in ("private", "channel"):
+        return True
+    message = update.effective_message
+    if update.callback_query is None and message is not None:
+        sender_chat = getattr(message, "sender_chat", None)
+        if sender_chat is not None and sender_chat.id == chat.id:
+            return True  # مشرف يرسل باسم المجموعة (مجهول)
+    user = update.effective_user
+    if user is None:
+        return False
+    cache = context.application.bot_data.setdefault("admin_cache", {})
+    key = (chat.id, user.id)
+    now = time.monotonic()
+    hit = cache.get(key)
+    if hit and now - hit[1] < ADMIN_CACHE_SECONDS:
+        return hit[0]
+    try:
+        member = await context.bot.get_chat_member(chat.id, user.id)
+    except TelegramError:
+        logger.warning("تعذّر التحقق من صلاحية %s في %s", user.id, chat.id)
+        return False
+    ok = member.status in ADMIN_STATUSES
+    cache[key] = (ok, now)
+    return ok
+
+
+def admin_only(handler):
+    """يغلّف أمراً: في المجموعات يُتجاهل بصمت إن لم يكن مرسله مشرفاً."""
+    async def wrapper(update, context):
+        if not await is_chat_admin(update, context):
+            return
+        await handler(update, context)
+    wrapper.__name__ = handler.__name__
+    return wrapper
+
+
+def daily_job_name(chat_id, kind):
+    return f"d:{chat_id}:{kind}"
+
+
+def cancel_daily(application, chat_id, kind=None):
+    for k in (kind,) if kind else DAILY_KINDS:
+        for job in application.job_queue.get_jobs_by_name(daily_job_name(chat_id, k)):
+            job.schedule_removal()
+
+
+def schedule_daily(application, chat_id):
+    """يعيد جدولة أذكار الصباح والمساء لهذه المحادثة من إعداداتها المحفوظة."""
+    cancel_daily(application, chat_id)
+    tzinfo = store.get_tzinfo(chat_id, "daily")
+    if tzinfo is None:
+        return
+    for kind in DAILY_KINDS:
+        cfg = store.get_daily(chat_id, kind)
+        parsed = parse_time(cfg["time"] or "")
+        if not (cfg["on"] and parsed):
+            continue
+        application.job_queue.run_daily(
+            send_daily_prompt,
+            time=dtime(parsed[0], parsed[1], tzinfo=tzinfo),
+            chat_id=int(chat_id),
+            name=daily_job_name(chat_id, kind),
+            data=kind,
+        )
+
+
+def cancel_scheduled(application, chat_id):
+    for job in application.job_queue.get_jobs_by_name(str(chat_id)):
+        job.schedule_removal()
+
+
+def schedule_for_chat(application, chat_id, replace=False):
+    """جدولة التذكير لهذه المحادثة حسب النمط والمدة المحفوظة له (5 أو 10 أو 30 دقيقة)."""
+    name = str(chat_id)
+    if not replace and application.job_queue.get_jobs_by_name(name):
+        return
+    cancel_scheduled(application, chat_id)
+    interval = store.get_interval(chat_id) * 60
+    application.job_queue.run_repeating(
+        send_reminder,
+        interval=interval,
+        first=interval,
+        chat_id=int(chat_id),
+        name=name,
+    )
+
+
+def forget_chat(context, chat_id):
+    """حذف المحادثة من السجل وإلغاء مهمتها (عند الحظر أو الطرد أو اختفاء المحادثة)."""
+    label = chat_label(chat_id)
+    store.unregister(chat_id)
+    cancel_scheduled(context.application, chat_id)
+    cancel_daily(context.application, chat_id)
+    notify_owner_later(context.bot, f"➖ أُزيلت المحادثة من السجل (حظر أو طرد أو اختفاء): {label}", key=f"gone:{chat_id}", gap=60)
+
+
+async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
+    """المهمة الدورية: ترسل الذكر المناسب لنمط المحادثة حسب مدتها، مع احترام الإيقاف المؤقت ووقت النوم."""
+    chat_id = context.job.chat_id
+    if store.is_paused(chat_id):
+        return  # الإيقاف المؤقت: لا شيء يُرسل حتى الضغط على «استئناف التذكير»
+    if sleep_active(chat_id):
+        return  # وقت النوم: لا إرسال من 11 ليلاً إلى 6 صباحاً بتوقيت المحادثة
+    text = reminder_text(chat_id)
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text)
+    except Forbidden:
+        logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
+        forget_chat(context, chat_id)
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
+            logger.info("المحادثة %s لم تعد موجودة — سأوقف التذكير", chat_id)
+            forget_chat(context, chat_id)
+        else:
+            logger.warning("تعذر الإرسال إلى %s: %s", chat_id, exc)
+    except TelegramError:
+        logger.exception("خطأ أثناء الإرسال إلى %s", chat_id)
+
+
+async def send_daily_prompt(context: ContextTypes.DEFAULT_TYPE):
+    """في موعد الصباح أو المساء: رسالة واحدة مع زر «ابدأ الأذكار» (لا تُرسل الأذكار دفعة واحدة)."""
+    chat_id = context.job.chat_id
+    kind = context.job.data
+    if kind not in DAILY_KINDS:
+        return
+    cfg = store.get_daily(chat_id, kind)
+    if not cfg["on"] or store.is_paused(chat_id) or not load_daily_items(kind):
+        return
+    title, icon = DAILY_KINDS[kind][1], DAILY_KINDS[kind][2]
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("ابدأ الأذكار", callback_data=f"dz:{kind}:go:0")]])
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=f"{icon} حان وقت {title}", reply_markup=markup)
+    except Forbidden:
+        forget_chat(context, chat_id)
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
+            forget_chat(context, chat_id)
+        else:
+            logger.warning("تعذر إرسال %s إلى %s: %s", title, chat_id, exc)
+    except TelegramError:
+        logger.exception("خطأ أثناء إرسال %s إلى %s", title, chat_id)
+
+
+async def backup_job(context: ContextTypes.DEFAULT_TYPE):
+    path = store.backup_now()
+    if path:
+        logger.info("نسخة احتياطية جديدة: %s", path)
+    if store.last_error:
+        await notify_owner(context.bot, f"❌ فشل النسخ الاحتياطي: {store.last_error}", key="backup-fail", gap=6 * 3600)
+
+
+# ============================== لوحات الأزرار ==============================
+
+def short(text, limit=60):
+    """تقصير نص زر الذكر حتى يبقى ضمن حد عرض الزر."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def interval_phrase(minutes):
+    """صياغة عربية للمدة: كل دقيقة، كل دقيقتين، كل 5 دقائق، كل 11 دقيقة، كل 100 دقيقة."""
+    if minutes == 1:
+        return "كل دقيقة"
+    if minutes == 2:
+        return "كل دقيقتين"
+    unit = "دقائق" if 3 <= (minutes % 100) <= 10 else "دقيقة"
+    return f"كل {minutes} {unit}"
+
+
+def main_menu_keyboard(chat_id):
+    """القائمة الرئيسية: الوضعان + اختيار ذكر محدد + وقت النوم + الإيقاف المؤقت/الاستئناف."""
+    pause_label = "▶️ استئناف التذكير" if store.is_paused(chat_id) else "⏸️ إيقاف مؤقت"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("وضع الجمعة", callback_data="menu:jum3a"),
+            InlineKeyboardButton("الوضع العادي", callback_data="menu:normal"),
+        ],
+        [InlineKeyboardButton("اختيار ذكر محدد", callback_data="menu:ik")],
+        [InlineKeyboardButton("⏱️ مدة التذكير", callback_data="menu:int")],
+        [InlineKeyboardButton("وقت النوم😴", callback_data="menu:sleep")],
+        [InlineKeyboardButton("أذكار الصباح والمساء 🌅🌙", callback_data="menu:daily")],
+        [InlineKeyboardButton(pause_label, callback_data="pz:toggle")],
+    ])
+
+
+def adhkar_keyboard():
+    """قائمة الأذكار المتاحة في /ikhtiyar — كل ذكر زر."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(short(dhikr), callback_data=f"ik:a:{i}")]
+        for i, dhikr in enumerate(ADHKAR)
+    ])
+
+
+def interval_keyboard(index):
+    """اختيار مدة تكرار الذكر المحدد: 5 أو 10 أو 30 دقيقة."""
+    rows = [[InlineKeyboardButton(interval_phrase(m), callback_data=f"ik:i:{index}:{m}")] for m in INTERVAL_CHOICES]
+    rows.append([InlineKeyboardButton("مدة أخرى ✍️", callback_data=f"ik:c:{index}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def sleep_menu_keyboard():
+    """قائمة وقت النوم: تفعيل أو تعطيل."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("تفعيل ✅", callback_data="sl:pick")],
+        [InlineKeyboardButton("تحديد ساعات النوم ✍️", callback_data="sl:win")],
+        [InlineKeyboardButton("تعطيل ❌", callback_data="sl:off")],
+    ])
+
+
+def country_keyboard(prefix, manual_cb=None):
+    """زر لكل دولة وبجانبه GMT، زران في كل صف، وزر «GMT يدوي». callback_data = prefix:رقم_الدولة"""
+    buttons = []
+    for i, (name, std, _zone) in enumerate(COUNTRIES):
+        label = f"{name} {gmt_text(std)}"
+        if name in AUTO_NOTE:
+            label += " " + AUTO_NOTE[name]
+        buttons.append(InlineKeyboardButton(label, callback_data=f"{prefix}:{i}"))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    if manual_cb:
+        rows.append([InlineKeyboardButton("GMT يدوي ✍️", callback_data=manual_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
+def sleep_tz_keyboard():
+    """قائمة الدول لوقت النوم."""
+    return country_keyboard("sl:c", "sl:man")
+
+
+def interval_menu_keyboard():
+    presets = [InlineKeyboardButton(str(m) if m == 1 else interval_phrase(m).replace("كل ", ""), callback_data=f"int:set:{m}") for m in (1, 5, 10, 30, 60)]
+    return InlineKeyboardMarkup([presets[:3], presets[3:], [InlineKeyboardButton("اكتب عدد الدقائق ✍️", callback_data="int:custom")]])
+
+
+def daily_menu_keyboard(chat_id):
+    rows = []
+    for kind, (_, title, icon) in DAILY_KINDS.items():
+        cfg = store.get_daily(chat_id, kind)
+        state = f"مفعّل {cfg['time']}" if cfg["on"] else "غير مفعّل"
+        rows.append([InlineKeyboardButton(f"{icon} {title}: {state}", callback_data=f"dz:{kind}:menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def audio_row(kind):
+    """زر الاستماع للتسجيل الكامل عند الطلب: يظهر فقط إن أضاف المالك تسجيلاً لهذا القسم."""
+    if owner_store.audio(kind):
+        return [[InlineKeyboardButton("🎧 استمع للتسجيل كاملاً", callback_data=f"dz:{kind}:aud")]]
+    return []
+
+
+def daily_kind_keyboard(chat_id, kind):
+    cfg = store.get_daily(chat_id, kind)
+    toggle = ("تعطيل ❌", f"dz:{kind}:off") if cfg["on"] else ("تفعيل ✅", f"dz:{kind}:on")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(toggle[0], callback_data=toggle[1])],
+        [InlineKeyboardButton("تغيير الوقت 🕒", callback_data=f"dz:{kind}:time"),
+         InlineKeyboardButton("تغيير الدولة 🌍", callback_data=f"dz:{kind}:zone")],
+        [InlineKeyboardButton("افتحها الآن 📖", callback_data=f"dz:{kind}:open")],
+    ] + audio_row(kind) + [
+        [InlineKeyboardButton("رجوع", callback_data="menu:daily")],
+    ])
+
+
+def daily_time_keyboard(kind):
+    presets = [InlineKeyboardButton(t, callback_data=f"dz:{kind}:t:{t.replace(':', '')}") for t in DAILY_PRESETS[kind]]
+    return InlineKeyboardMarkup([
+        presets[:2], presets[2:],
+        [InlineKeyboardButton("وقت آخر ✍️", callback_data=f"dz:{kind}:custom")],
+    ])
+
+
+def sleep_tz_label(offset):
+    """النص الكامل لتوقيت GMT (للإعدادات القديمة المحفوظة بالفرق فقط)."""
+    for entry in SLEEP_TIMEZONES:
+        if entry[0] == offset:
+            return " ".join(entry[1:])
+    return f"GMT+{offset}"
+
+
+async def send_welcome(bot, chat_id, text=None, preview=False):
+    """رسالة الترحيب عند /start وأول استخدام: الصورة مرفقة بالنص + القائمة الرئيسية بالأزرار.
+    الصورة: معرّف رفعه المالك أولاً، ثم الملف المحلي، ثم النص وحده. text/preview لمعاينة المالك."""
+    markup = main_menu_keyboard(chat_id)
+    message = text if text is not None else current_start_text()
+    caption = message if len(message) <= 1024 else None
+    candidates = []
+    saved = owner_store.start_photo()
+    if saved:
+        candidates.append(("id", saved["file_id"]))
+    if os.path.exists(IMAGE_FILE):
+        candidates.append(("file", IMAGE_FILE))
+    for kind, ref in candidates:
+        try:
+            if kind == "id":
+                await bot.send_photo(chat_id=chat_id, photo=ref, caption=caption, reply_markup=markup)
+            else:
+                with open(ref, "rb") as photo:
+                    await bot.send_photo(chat_id=chat_id, photo=photo, caption=caption, reply_markup=markup)
+            if caption is None:  # حد التلجرام للنص المرفق بالصورة — نرسل الشرح رسالة منفصلة
+                await bot.send_message(chat_id=chat_id, text=message, reply_markup=markup)
+            return
+        except TelegramError as exc:
+            logger.warning("تعذر إرسال صورة الترحيب (%s) إلى %s — %s", kind, chat_id, sanitize(exc))
+            if kind == "id" and not preview:
+                notify_owner_later(bot, "⚠️ تعذّر إرسال صورة البداية المحفوظة من حسابك، استُعملت الصورة المحلية أو النص. قد يلزم رفعها من جديد.", key="photo-id", gap=3600)
+    await bot.send_message(chat_id=chat_id, text=message, reply_markup=markup)
+
+
+# ============================== لوحة المالك ==============================
+# كل ما في هذا القسم للمالك وحده: خاص + معرّفه الرقمي. غيره يُتجاهل بصمت ويكمل سلوكه المعتاد.
+
+OWNER_BACKUP_KEEP = 10
+PENDING_SECONDS = 30 * 60
+BACKUP_NAME_RE = re.compile(r"^chats_data-\d{8}-\d{6}-[0-9a-f]{6}\.json$")
+_TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{20,}")
+
+
+def sanitize(text):
+    """يخفي أي توكن من نص قبل إرساله أو تسجيله."""
+    text = _TOKEN_RE.sub("***", str(text))
+    if BOT_TOKEN:
+        text = text.replace(BOT_TOKEN, "***")
+    return text
+
+
+def is_owner(update):
+    user, chat = update.effective_user, update.effective_chat
+    return bool(OWNER_ID and user and chat and chat.type == "private" and user.id == OWNER_ID)
+
+
+def _atomic_write(path, text):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".own_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def snapshot_file(path, prefix):
+    """نسخة من ملف موجود قبل تغييره (في مجلد owner_backups) مع الاحتفاظ بآخر 10."""
+    if not os.path.exists(path):
+        return None
+    os.makedirs(OWNER_BACKUP_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = os.path.join(OWNER_BACKUP_DIR, f"{prefix}-{stamp}.json")
+    n = 1
+    while os.path.exists(target):
+        n += 1
+        target = os.path.join(OWNER_BACKUP_DIR, f"{prefix}-{stamp}-{n}.json")
+    with open(path, "rb") as src, open(target, "wb") as dst:
+        dst.write(src.read())
+    olds = sorted(n for n in os.listdir(OWNER_BACKUP_DIR) if n.startswith(prefix + "-"))
+    for old in olds[:-OWNER_BACKUP_KEEP]:
+        try:
+            os.remove(os.path.join(OWNER_BACKUP_DIR, old))
+        except OSError:
+            pass
+    return target
+
+
+class OwnerSettings:
+    """ما يحدده المالك من داخل البوت: معرّف صورة البداية، تسجيلا الصباح والمساء، ونص رسالة البداية المعدّل."""
+
+    def __init__(self, path):
+        self.path = path
+        self.last_error = None
+        self.data = self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+            raise ValueError("بنية غير صحيحة")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            logger.warning("ملف إعدادات المالك تالف — سأحفظه كما هو وأبدأ بإعدادات فارغة")
+            try:
+                os.replace(self.path, f"{self.path}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+            except OSError:
+                pass
+            return {}
+
+    def save(self):
+        try:
+            snapshot_file(self.path, "owner_settings")
+            _atomic_write(self.path, json.dumps(self.data, ensure_ascii=False, indent=2, sort_keys=True))
+            self.last_error = None
+            return True
+        except OSError as exc:
+            self.last_error = str(exc)
+            logger.exception("فشل حفظ إعدادات المالك")
+            return False
+
+    def start_photo(self):
+        v = self.data.get("start_photo")
+        return v if isinstance(v, dict) and isinstance(v.get("file_id"), str) and v["file_id"] else None
+
+    def set_start_photo(self, file_id, unique_id=""):
+        self.data["start_photo"] = {"file_id": file_id, "unique_id": unique_id}
+        return self.save()
+
+    def audio(self, kind):
+        v = (self.data.get("audio") or {}).get(kind)
+        ok = isinstance(v, dict) and isinstance(v.get("file_id"), str) and v["file_id"] and v.get("type") in ("voice", "audio")
+        return v if ok else None
+
+    def set_audio(self, kind, file_id, ftype, unique_id="", duration=None):
+        self.data.setdefault("audio", {})[kind] = {"file_id": file_id, "type": ftype, "unique_id": unique_id, "duration": duration}
+        return self.save()
+
+    def start_text(self):
+        v = self.data.get("start_text")
+        return v if isinstance(v, str) and v.strip() else None
+
+    def set_start_text(self, text):
+        if text is None:
+            self.data.pop("start_text", None)
+        else:
+            self.data["start_text"] = text
+        return self.save()
+
+
+owner_store = OwnerSettings(OWNER_FILE)
+
+
+class Health:
+    def __init__(self):
+        self.started = datetime.now()
+        self.errors = {}
+        self.alerts_sent = 0
+        self.last_alert = {}
+
+
+health = Health()
+
+
+def current_start_text():
+    return owner_store.start_text() or START_MESSAGE
+
+
+async def notify_owner(bot, text, key=None, gap=0):
+    """تنبيه للمالك. لا يرفع استثناءً أبداً، ويمنع التكرار المزعج لنفس المفتاح خلال gap ثانية."""
+    if not OWNER_ID:
+        return False
+    now = time.monotonic()
+    if key is not None and gap:
+        last = health.last_alert.get(key)
+        if last is not None and now - last < gap:
+            return False
+        health.last_alert[key] = now
+    try:
+        await bot.send_message(chat_id=OWNER_ID, text=sanitize(text)[:4000])
+        health.alerts_sent += 1
+        return True
+    except Exception:   # التنبيه لا يجوز أن يُسقط المعالج الأصلي
+        logger.warning("تعذّر إرسال تنبيه للمالك")
+        return False
+
+
+_bg_tasks = set()
+
+
+def notify_owner_later(bot, text, key=None, gap=0):
+    """من دوال غير async: يجدول التنبيه إن كانت حلقة الأحداث تعمل."""
+    try:
+        task = asyncio.get_running_loop().create_task(notify_owner(bot, text, key, gap))
+    except RuntimeError:
+        return
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+def chat_label(chat_id, info=None):
+    info = info if info is not None else store.chats.get(store.key(chat_id), {})
+    kind = {"private": "خاص", "group": "مجموعة", "supergroup": "مجموعة"}.get(info.get("type"), info.get("type") or "؟")
+    title = (info.get("title") or "").strip()
+    return f"{kind} «{title}» ({chat_id})" if title else f"{kind} ({chat_id})"
+
+
+# ---------- الإحصاءات والحالة ----------
+
+def stats_text():
+    chats = store.chats
+    total = len(chats)
+    private = sum(1 for v in chats.values() if v.get("type") == "private")
+    groups = sum(1 for v in chats.values() if v.get("type") in ("group", "supergroup"))
+    other = total - private - groups
+    modes = {MODE_NORMAL: 0, MODE_JUM3A: 0, MODE_IKHTIYAR: 0}
+    for k in chats:
+        modes[store.get_mode(k)] = modes.get(store.get_mode(k), 0) + 1
+    daily = {kind: sum(1 for k in chats if store.get_daily(k, kind)["on"]) for kind in DAILY_KINDS}
+    sleeping = sum(1 for k in chats if store.get_sleep_tz(k) is not None)
+    paused = sum(1 for k in chats if store.is_paused(k))
+    spread = {}
+    for k in chats:
+        spread[store.get_interval(k)] = spread.get(store.get_interval(k), 0) + 1
+    top = sorted(spread.items(), key=lambda x: (-x[1], x[0]))[:5]
+    lines = [
+        "📊 إحصاءات المحادثات المحفوظة الآن",
+        f"• المجموع: {total} (خاص {private}، مجموعات {groups}" + (f"، غير معروف {other}" if other else "") + ")",
+        f"• الأوضاع: عادي {modes[MODE_NORMAL]}، جمعة {modes[MODE_JUM3A]}، ذكر محدد {modes[MODE_IKHTIYAR]}",
+        f"• أذكار الصباح مفعّلة: {daily['s']}، أذكار المساء مفعّلة: {daily['m']}",
+        f"• وقت النوم مفعّل: {sleeping}، إيقاف مؤقت: {paused}",
+        "• أكثر المدد استخداماً: " + ("، ".join(f"{interval_phrase(m)} ({n})" for m, n in top) if top else "لا شيء"),
+        "",
+        "هذه صورة اللحظة من الملف المحفوظ، وليست عدد المستخدمين النشطين شهرياً عند تيليجرام، وعدد أعضاء المجموعات ليس عدد مستخدمي البوت.",
+    ]
+    return "\n".join(lines)
+
+
+def _fmt_dt(dt):
+    return dt.strftime("%Y-%m-%d %H:%M") if dt else "لا يوجد"
+
+
+def content_status():
+    data = read_content_data()
+    if data is None:
+        return "غير موجود أو تالف"
+    s, m = len(data.get("morning") or []), len(data.get("evening") or [])
+    return f"{'معتمد ✅' if data.get('approved') is True else 'غير معتمد بعد'}: صباح {s}، مساء {m}"
+
+
+def health_text():
+    now = datetime.now()
+    up = now - health.started
+    days, rem = divmod(int(up.total_seconds()), 86400)
+    hours, rem = divmod(rem, 3600)
+    backups = store.list_backups()
+    newest = None
+    if backups:
+        try:
+            newest = datetime.fromtimestamp(os.path.getmtime(backups[0]))
+        except OSError:
+            newest = None
+    errs = "، ".join(f"{k}: {v}" for k, v in sorted(health.errors.items())) or "لا أخطاء منذ التشغيل"
+    media = []
+    media.append("صورة البداية: " + ("من حسابك" if owner_store.start_photo() else "الملف المحلي"))
+    for kind, (_, title, _icon) in DAILY_KINDS.items():
+        media.append(f"تسجيل {title.replace('أذكار ', '')}: " + ("مضاف" if owner_store.audio(kind) else "غير مضاف"))
+    zone_bad = [k for k in store.chats if not zone_available(store.get_tz_spec(k))]
+    lines = [
+        "🩺 حالة البوت",
+        f"• يعمل منذ: {days} يوم و{hours} ساعة" if days else f"• يعمل منذ: {hours} ساعة و{rem // 60} دقيقة",
+        f"• المحادثات المحفوظة: {len(store.chats)}",
+        f"• النسخ الاحتياطية: {len(backups)} (آخر ملف: {_fmt_dt(newest)})، تُؤخذ كل ساعة عند تغيّر البيانات",
+        f"• آخر نسخة أنشأها هذا التشغيل: {_fmt_dt(store.last_backup_at)}",
+        f"• آخر خطأ نسخ: {store.last_error or 'لا يوجد'}",
+        f"• الأخطاء: {errs}",
+        f"• تنبيهات أُرسلت لك: {health.alerts_sent}",
+        f"• محتوى الصباح والمساء: {content_status()}",
+        "• " + "، ".join(media),
+    ]
+    if zone_bad:
+        lines.append(f"• تحذير: {len(zone_bad)} محادثة بمنطقة زمنية مسماة وقاعدة المناطق غير متاحة (ثبّت tzdata)")
+    lines += ["", "إن توقف الهاتف أو Termux كلياً فلن يستطيع البوت إبلاغك بنفسه."]
+    return "\n".join(lines)
+
+
+# ---------- المحتوى ----------
+
+def read_content_data():
+    try:
+        with open(CONTENT_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def validate_content(data):
+    """يتحقق من بنية ملف المحتوى فقط (لا من صحة النص الديني). يعيد (ok, رسالة)."""
+    if not isinstance(data, dict):
+        return False, "الملف ليس كائن JSON."
+    for key in ("morning", "evening"):
+        items = data.get(key)
+        if not isinstance(items, list) or not items:
+            return False, f"القسم {key} مفقود أو فارغ."
+        for i, item in enumerate(items, 1):
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"].strip():
+                return False, f"{key}: البند {i} بلا نص."
+            if "count" in item and item["count"] is not None and (not isinstance(item["count"], int) or isinstance(item["count"], bool) or item["count"] < 1):
+                return False, f"{key}: عدد غير صحيح في البند {i}."
+            if "source" in item and item["source"] is not None and not isinstance(item["source"], str):
+                return False, f"{key}: مصدر غير نصي في البند {i}."
+            if len(render_item(key, items, i - 1)) > 4000:
+                return False, f"{key}: البند {i} أطول من حد رسالة تيليجرام."
+    return True, "البنية سليمة."
+
+
+def render_item(section, items, index):
+    title = {"morning": "أذكار الصباح", "evening": "أذكار المساء"}[section]
+    item = items[index]
+    parts = [f"{title} ({index + 1}/{len(items)})", "", item["text"].strip()]
+    if item.get("count"):
+        parts += ["", f"التكرار: {item['count']}"]
+    if item.get("source"):
+        parts += ["", f"المصدر: {item['source']}"]
+    return "\n".join(parts)
+
+
+def adopt_content(data):
+    """يكتب ملف المحتوى بعد تأكيد المالك: نسخة من القديم أولاً ثم استبدال آمن بقيمة approved=true."""
+    new = dict(data)
+    new["approved"] = True
+    snapshot_file(CONTENT_FILE, "azkar_daily_content")
+    _atomic_write(CONTENT_FILE, json.dumps(new, ensure_ascii=False, indent=2))
+
+
+# ---------- الاستعادة ----------
+
+def backup_path(name):
+    if not isinstance(name, str) or not BACKUP_NAME_RE.match(name):
+        return None
+    path = os.path.join(store.backup_dir, name)
+    return path if os.path.isfile(path) else None
+
+
+def restore_diff(chats):
+    now = set(store.chats)
+    old = set(chats)
+    changed = sum(1 for k in now & old if store.chats[k] != chats[k])
+    return {"now": len(now), "backup": len(old), "added": len(old - now), "removed": len(now - old), "changed": changed}
+
+
+def apply_restore(application, chats):
+    """يستبدل المحادثات الحالية بنسخة سليمة ويعيد جدولة كل شيء. يعيد (ok, رسالة)."""
+    old_keys = set(store.chats)
+    store.last_error = None
+    store.backup_now()    # نسخة أمان من الحالة الحالية (تُتجاهل إن لم تتغير)
+    if store.last_error:
+        return False, f"تعذّر أخذ نسخة أمان من الحالة الحالية، فلم أستعد شيئاً: {store.last_error}"
+    previous = store.chats
+    store.chats = chats
+    store.last_save_error = None
+    store.save()
+    if store.last_save_error:
+        store.chats = previous
+        return False, "تعذّر حفظ الملف، فأبقيت الحالة الحالية كما هي."
+    def reschedule(target):
+        for k in old_keys | set(chats) | set(target):
+            cancel_scheduled(application, k)
+            cancel_daily(application, k)
+        for k in target:
+            try:
+                schedule_for_chat(application, int(k), replace=True)
+                schedule_daily(application, int(k))
+            except (ValueError, TypeError):
+                logger.warning("معرّف محادثة غير صالح في النسخة: %s", k)
+    try:
+        reschedule(chats)
+    except Exception as e:   # فشل الجدولة: نرجع الحالة السابقة كاملة (ملف + جداول)
+        logger.exception("فشلت إعادة الجدولة بعد الاستعادة")
+        store.chats = previous
+        store.save()
+        try:
+            reschedule(previous)
+        except Exception:
+            logger.exception("تعذّرت إعادة جداول الحالة السابقة")
+        return False, "تعذّرت إعادة جدولة التذكيرات، فأعدت الحالة السابقة كما كانت."
+    return True, f"تمت الاستعادة: {len(chats)} محادثة، وأُعيدت جدولة التذكيرات."
+
+
+# ---------- لوحات المالك ----------
+
+def owner_panel_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 الإحصاءات", callback_data="ow:st"), InlineKeyboardButton("🩺 حالة البوت", callback_data="ow:hl")],
+        [InlineKeyboardButton("💾 نسخة احتياطية الآن", callback_data="ow:bk"), InlineKeyboardButton("♻️ استعادة نسخة", callback_data="ow:rs")],
+        [InlineKeyboardButton("🖼️ الصورة والتسجيلات", callback_data="ow:md"), InlineKeyboardButton("📝 الرسالة والمحتوى", callback_data="ow:ct")],
+    ])
+
+
+def content_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("معاينة رسالة البداية", callback_data="ow:sp")],
+        [InlineKeyboardButton("تعديل رسالة البداية", callback_data="ow:se")],
+        [InlineKeyboardButton("معاينة المحتوى الحالي", callback_data="ow:cc")],
+        [InlineKeyboardButton("رجوع", callback_data="ow:home")],
+    ])
+
+
+def confirm_keyboard(ok_data, ok_label="✅ اعتماد", cancel_label="إلغاء"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(ok_label, callback_data=ok_data), InlineKeyboardButton(cancel_label, callback_data="ow:x")]])
+
+
+def viewer_markup(section, index, total):
+    row = []
+    if index > 0:
+        row.append(InlineKeyboardButton("➡️ السابق", callback_data=f"ow:cv:{section}:{index - 1}"))
+    if index + 1 < total:
+        row.append(InlineKeyboardButton("التالي ⬅️", callback_data=f"ow:cv:{section}:{index + 1}"))
+    rows = [row] if row else []
+    other = "m" if section == "s" else "s"
+    rows.append([InlineKeyboardButton("عرض " + ("المساء" if other == "m" else "الصباح"), callback_data=f"ow:cv:{other}:0")])
+    return InlineKeyboardMarkup(rows)
+
+
+SECTION = {"s": "morning", "m": "evening"}
+
+
+def _pending(context):
+    store_ = context.application.bot_data.setdefault("owner_pending", {})
+    for k in [k for k, v in store_.items() if isinstance(v, dict) and time.monotonic() - v.get("t", 0) > PENDING_SECONDS]:
+        store_.pop(k, None)
+    return store_
+
+
+def _set_pending(context, key, **value):
+    _pending(context)[key] = dict(value, t=time.monotonic())
+
+
+async def cmd_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/owner: لوحة المالك (لا ردّ لغير المالك)."""
+    if not is_owner(update):
+        return
+    await context.bot.send_message(
+        update.effective_chat.id,
+        "لوحة المالك. تستطيع هنا أيضاً إرسال صورة (كصورة لا كملف) أو تسجيل صوتي، أو ملف JSON للمحتوى، فأعرضه لك قبل الاعتماد.",
+        reply_markup=owner_panel_keyboard(),
+    )
+
+
+async def send_media_by_id(bot, chat_id, entry, caption=None, reply_markup=None):
+    if entry["type"] == "voice":
+        return await bot.send_voice(chat_id=chat_id, voice=entry["file_id"], caption=caption, reply_markup=reply_markup)
+    return await bot.send_audio(chat_id=chat_id, audio=entry["file_id"], caption=caption, reply_markup=reply_markup)
+
+
+async def on_owner_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """صورة أو صوت يرسله المالك في الخاص: معاينة ثم اعتماد. غير المالك يعامَل كرسالة خاصة عادية."""
+    if not is_owner(update):
+        await on_private_message(update, context)
+        return
+    message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    if message.photo:
+        best = message.photo[-1]
+        _set_pending(context, "media", kind="photo", file_id=best.file_id, unique_id=best.file_unique_id)
+        try:
+            text = current_start_text()
+            await bot.send_photo(chat.id, best.file_id, caption=text if len(text) <= 1024 else None)
+        except TelegramError:
+            await bot.send_message(chat.id, "تعذّر عرض هذه الصورة. أعد إرسالها كصورة عادية.")
+            return
+        await bot.send_message(chat.id, "هذه معاينة رسالة البداية بهذه الصورة. أتعتمدها صورةً للبداية لجميع المحادثات الجديدة؟",
+                               reply_markup=confirm_keyboard("ow:mp:ph", "✅ اعتماد صورة البداية"))
+        return
+    media = message.voice or message.audio
+    ftype = "voice" if message.voice else "audio"
+    if media is None:
+        return
+    _set_pending(context, "media", kind=ftype, file_id=media.file_id, unique_id=media.file_unique_id, duration=getattr(media, "duration", None))
+    entry = {"file_id": media.file_id, "type": ftype}
+    try:
+        await send_media_by_id(bot, chat.id, entry)
+    except TelegramError:
+        await bot.send_message(chat.id, "تعذّر عرض هذا التسجيل.")
+        return
+    await bot.send_message(chat.id, "هذا التسجيل: لأي قسم تعتمده؟ يُرسل لمن يطلبه فقط، لا تلقائياً.", reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("🌅 تسجيل الصباح", callback_data="ow:mp:as"), InlineKeyboardButton("🌙 تسجيل المساء", callback_data="ow:mp:am")],
+        [InlineKeyboardButton("إلغاء", callback_data="ow:x")],
+    ]))
+
+
+async def on_owner_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ملف يرسله المالك: JSON للمحتوى يُفحص ويُعرض قبل الاعتماد."""
+    if not is_owner(update):
+        await on_private_message(update, context)
+        return
+    message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    doc = message.document
+    name = (doc.file_name or "").lower()
+    if not name.endswith(".json"):
+        await bot.send_message(chat.id, "الملفات المقبولة هنا: JSON للمحتوى. الصورة تُرسل كصورة عادية لا كملف.")
+        return
+    if (doc.file_size or 0) > 2_000_000:
+        await bot.send_message(chat.id, "الملف أكبر من 2 ميغابايت.")
+        return
+    try:
+        tg_file = await bot.get_file(doc.file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        data = json.loads(raw.decode("utf-8"))
+    except (TelegramError, ValueError, UnicodeDecodeError):
+        await bot.send_message(chat.id, "تعذّرت قراءة الملف كـ JSON سليم.")
+        return
+    ok, why = validate_content(data)
+    if not ok:
+        await bot.send_message(chat.id, f"لم يُقبل الملف: {why} لم يتغير شيء.")
+        return
+    _set_pending(context, "content", data=data)
+    await send_content_preview(bot, chat.id, data, "الملف الذي أرسلته")
+    await bot.send_message(chat.id, "عاينت الشكل الذي سيصل للمستخدمين. أتعتمد هذا المحتوى لجميع المحادثات؟ لا تُرسل رسائل جماعية، يُستخدم في الأذكار القادمة.",
+                           reply_markup=confirm_keyboard("ow:ca:up", "✅ اعتماد للجميع"))
+
+
+async def send_content_preview(bot, chat_id, data, label):
+    s, m = data["morning"], data["evening"]
+    await bot.send_message(chat_id, f"معاينة {label}: صباح {len(s)} بنداً، مساء {len(m)} بنداً. هذا أول بند من كل قسم كما يصل للمستخدمين:")
+    await bot.send_message(chat_id, render_item("morning", s, 0))
+    await bot.send_message(chat_id, render_item("evening", m, 0))
+    await bot.send_message(chat_id, "لتصفح كل البنود:", reply_markup=viewer_markup("s", 0, len(s)))
+
+
+async def handle_owner_text(update, context):
+    """نص من المالك بينما ننتظر منه رسالة البداية الجديدة. يعيد True إن عالجه."""
+    pend = _pending(context)
+    if "await_start_text" not in pend:
+        return False
+    message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    text = message.text or ""
+    pend.pop("await_start_text", None)
+    if not text.strip() or len(text) > 4096:
+        await bot.send_message(chat.id, "النص فارغ أو أطول من 4096 حرفاً. لم يتغير شيء.")
+        return True
+    _set_pending(context, "start_text", text=text)
+    await send_welcome(bot, chat.id, text=text, preview=True)
+    await bot.send_message(chat.id, "هذه رسالة البداية كما ستصل. أتعتمدها لجميع من يبدأ البوت بعد الآن؟",
+                           reply_markup=confirm_keyboard("ow:st2:ok", "✅ اعتماد"))
+    return True
+
+
+async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str):
+    query, bot, chat = update.callback_query, context.bot, update.effective_chat
+    parts = data.split(":")
+    act = parts[1] if len(parts) > 1 else ""
+    arg = parts[2:] if len(parts) > 2 else []
+    pend = _pending(context)
+
+    async def say(text, markup=None):
+        await bot.send_message(chat.id, text, reply_markup=markup)
+
+    if act == "home":
+        await say("لوحة المالك:", owner_panel_keyboard())
+    elif act == "x":
+        pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None)
+        await say("أُلغي. لم يتغير شيء.")
+    elif act == "st":
+        await say(stats_text())
+    elif act == "hl":
+        await say(health_text())
+    elif act == "bk":
+        store.last_error = None
+        path = store.backup_now()
+        if store.last_error:
+            await say(f"❌ فشل إنشاء النسخة: {sanitize(store.last_error)}")
+        elif path:
+            await say(f"✅ أُنشئت نسخة: {os.path.basename(path)}")
+        elif not store.chats:
+            await say("لا محادثات محفوظة، فلا نسخة تُنشأ.")
+        else:
+            await say("لا تغيير منذ آخر نسخة، فلا حاجة لنسخة جديدة.")
+    elif act == "rs":
+        rows = []
+        lines = ["♻️ أحدث النسخ السليمة (اختر واحدة لأرى أثرها قبل أي تغيير):"]
+        for path in store.list_backups()[:5]:
+            try:
+                chats = ChatStore._read_chats(path)
+            except (OSError, ValueError, AttributeError):
+                continue
+            name = os.path.basename(path)
+            lines.append(f"• {name}: {len(chats)} محادثة")
+            rows.append([InlineKeyboardButton(f"{name[11:24]} ({len(chats)})", callback_data=f"ow:rp:{name}")])
+        if not rows:
+            await say("لا توجد نسخة سليمة.")
+        else:
+            rows.append([InlineKeyboardButton("إلغاء", callback_data="ow:x")])
+            await say("\n".join(lines), InlineKeyboardMarkup(rows))
+    elif act in ("rp", "rc", "rg"):
+        path = backup_path(arg[0] if arg else "")
+        if not path:
+            await say("هذه النسخة غير موجودة.")
+            return
+        try:
+            chats = ChatStore._read_chats(path)
+        except (OSError, ValueError, AttributeError):
+            await say("هذه النسخة غير سليمة، لن أستعيدها.")
+            return
+        name = os.path.basename(path)
+        d = restore_diff(chats)
+        if act == "rp":
+            await say(f"أثر استعادة {name}:\n• الآن: {d['now']} محادثة، في النسخة: {d['backup']}\n• ستعود محادثات غير موجودة الآن: {d['added']}\n• ستختفي محادثات موجودة الآن: {d['removed']}\n• ستتغير إعدادات: {d['changed']}\nالاستعادة تعيد الإعدادات إلى وقت النسخة.",
+                      InlineKeyboardMarkup([[InlineKeyboardButton("متابعة", callback_data=f"ow:rc:{name}"), InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+        elif act == "rc":
+            await say("تأكيد أخير: ستُستبدل الإعدادات الحالية بهذه النسخة بعد أخذ نسخة أمان من الحالة الحالية. أتستعيد الآن؟",
+                      InlineKeyboardMarkup([[InlineKeyboardButton("نعم، استعد الآن", callback_data=f"ow:rg:{name}"), InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+        else:
+            ok, msg_text = apply_restore(context.application, chats)
+            await say(("✅ " if ok else "❌ ") + msg_text)
+    elif act == "md":
+        lines = ["🖼️ الصورة والتسجيلات",
+                 "• صورة البداية: " + ("من حسابك" if owner_store.start_photo() else "الملف المحلي azkar_start_image.png")]
+        for kind, (_, title, _icon) in DAILY_KINDS.items():
+            lines.append(f"• تسجيل {title}: " + ("مضاف" if owner_store.audio(kind) else "غير مضاف"))
+        lines.append("\nلتغيير أي منها أرسل هنا صورة (كصورة لا كملف) أو تسجيلاً صوتياً، فأعرضه لك وتعتمده بزر. التسجيل يُرسل لمن يطلبه فقط.")
+        await say("\n".join(lines))
+    elif act == "mp":
+        m = pend.get("media")
+        which = arg[0] if arg else ""
+        if not m:
+            await say("انتهت صلاحية المعاينة أو لا يوجد ملف معلق. أعد إرساله.")
+            return
+        if which == "ph" and m["kind"] == "photo":
+            ok = owner_store.set_start_photo(m["file_id"], m.get("unique_id", ""))
+            label = "صورة البداية"
+        elif which in ("as", "am") and m["kind"] in ("voice", "audio"):
+            kind = "s" if which == "as" else "m"
+            ok = owner_store.set_audio(kind, m["file_id"], m["kind"], m.get("unique_id", ""), m.get("duration"))
+            label = "تسجيل " + DAILY_KINDS[kind][1].replace("أذكار ", "")
+        else:
+            await say("هذا الاختيار لا يناسب نوع الملف المرسل.")
+            return
+        pend.pop("media", None)
+        await say(f"✅ حُفظ {label}." if ok else "❌ تعذّر حفظ الإعداد، لم يتغير شيء.")
+    elif act == "ct":
+        await say("📝 الرسالة والمحتوى", content_menu_keyboard())
+    elif act == "sp":
+        await send_welcome(bot, chat.id, preview=True)
+    elif act == "se":
+        _set_pending(context, "await_start_text")
+        await say("أرسل الآن نص رسالة البداية الجديد كاملاً في رسالة واحدة (حتى 4096 حرفاً). ستراه كما سيصل قبل أي اعتماد.",
+                  InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x"), InlineKeyboardButton("الرجوع للنص الأصلي", callback_data="ow:st2:reset")]]))
+    elif act == "st2":
+        which = arg[0] if arg else ""
+        if which == "ok":
+            p = pend.get("start_text")
+            if not p:
+                await say("انتهت صلاحية المعاينة. ابدأ من جديد.")
+                return
+            ok = owner_store.set_start_text(p["text"])
+            pend.pop("start_text", None)
+            await say("✅ اعتُمدت رسالة البداية الجديدة." if ok else "❌ تعذّر الحفظ، لم يتغير شيء.")
+        elif which == "reset":
+            pend.pop("await_start_text", None)
+            ok = owner_store.set_start_text(None)
+            await say("✅ عادت رسالة البداية إلى النص الأصلي." if ok else "❌ تعذّر الحفظ.")
+    elif act == "cc":
+        data_ = read_content_data()
+        ok, why = validate_content(data_) if data_ is not None else (False, "الملف غير موجود أو تالف.")
+        if not ok:
+            await say(f"المحتوى الحالي غير صالح للعرض: {why}")
+            return
+        await send_content_preview(bot, chat.id, data_, "المحتوى الحالي")
+        if data_.get("approved") is True:
+            await say("المحتوى الحالي معتمد ويعمل.")
+        else:
+            _set_pending(context, "content", data=data_)
+            await say("المحتوى الحالي غير معتمد، فلا يستطيع أحد تفعيل الأذكار الآن. أتعتمده كما عاينته؟",
+                      confirm_keyboard("ow:ca:up", "✅ اعتماد للجميع"))
+    elif act == "cv":
+        sec, idx = (arg + ["s", "0"])[:2] if len(arg) >= 2 else ("s", "0")
+        data_ = (pend.get("content") or {}).get("data") or read_content_data()
+        if sec not in SECTION or not isinstance(data_, dict) or not validate_content(data_)[0]:
+            return
+        items = data_[SECTION[sec]]
+        try:
+            i = int(idx)
+        except ValueError:
+            return
+        if not (0 <= i < len(items)):
+            return
+        try:
+            await query.edit_message_text(render_item(SECTION[sec], items, i), reply_markup=viewer_markup(sec, i, len(items)))
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                logger.warning("تعذّر تحديث العارض: %s", exc)
+    elif act == "ca":
+        p = pend.get("content")
+        if not p:
+            await say("انتهت صلاحية المعاينة. ابدأ من جديد.")
+            return
+        ok, why = validate_content(p["data"])
+        if not ok:
+            await say(f"لم يُعتمد: {why}")
+            return
+        try:
+            adopt_content(p["data"])
+        except OSError as exc:
+            await say(f"❌ تعذّر الحفظ، لم يتغير شيء: {sanitize(exc)}")
+            return
+        pend.pop("content", None)
+        await say("✅ اعتُمد المحتوى. صار متاحاً للتفعيل ويُستخدم في الأذكار القادمة، ولم تُرسل رسائل جماعية. النسخة السابقة محفوظة في owner_backups.")
+
+
+async def on_error(update, context):
+    """أي خطأ غير معالَج: تسجيله وعدّه وتنبيه المالك (مرة كل ساعة لكل نوع) بلا أي توكن."""
+    err = context.error
+    name = type(err).__name__
+    logger.error("خطأ غير معالَج: %s", sanitize(err))
+    health.errors[name] = health.errors.get(name, 0) + 1
+    await notify_owner(context.bot, f"⚠️ خطأ في البوت: {name}: {str(err)[:300]}", key=f"err:{name}", gap=3600)
+
+
+# ============================== المعالجات ==============================
+
+@admin_only
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """الاستجابة لـ /start: الصورة + رسالة الشرح + قائمة الأزرار + تسجيل المحادثة وبدء التذكير."""
+    chat = update.effective_chat
+    user = update.effective_user
+    title = chat.title or (user.full_name if user else "")
+    store.register(chat.id, title or "", chat.type)
+    schedule_for_chat(context.application, chat.id)
+    await send_welcome(context.bot, chat.id)
+
+
+@admin_only
+async def cmd_jum3a(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تفعيل نمط الجمعة لهذه المحادثة فقط."""
+    chat = update.effective_chat
+    store.register(chat.id, chat.title or "", chat.type)
+    store.set_mode(chat.id, MODE_JUM3A)
+    schedule_for_chat(context.application, chat.id, replace=True)
+    await update.effective_message.reply_text(mode_confirm_text(chat.id, MODE_JUM3A))
+
+
+@admin_only
+async def cmd_normal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """العودة إلى النمط العادي لهذه المحادثة فقط."""
+    chat = update.effective_chat
+    store.register(chat.id, chat.title or "", chat.type)
+    store.set_mode(chat.id, MODE_NORMAL)
+    schedule_for_chat(context.application, chat.id, replace=True)
+    await update.effective_message.reply_text(mode_confirm_text(chat.id, MODE_NORMAL))
+
+
+@admin_only
+async def cmd_ikhtiyar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ikhtiyar: قائمة الأذكار المتاحة بالأزرار — بعد الاختيار تظهر مدد التكرار."""
+    chat = update.effective_chat
+    store.register(chat.id, chat.title or "", chat.type)
+    await update.effective_message.reply_text(IKHTIYAR_PROMPT, reply_markup=adhkar_keyboard())
+
+
+@admin_only
+async def cmd_sabah(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/sabah: فتح أذكار الصباح الآن."""
+    await open_daily_now(update.effective_chat, context, "s")
+
+
+@admin_only
+async def cmd_masaa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/masaa: فتح أذكار المساء الآن."""
+    await open_daily_now(update.effective_chat, context, "m")
+
+
+NO_CONTENT_TEXT = "نصوص أذكار الصباح والمساء لم تُضَف بعد، فلا يمكن تفعيلها الآن."
+
+
+def reading_markup(kind, index, total):
+    rows = []
+    if index + 1 < total:
+        rows.append([InlineKeyboardButton("التالي ⬅️", callback_data=f"dz:{kind}:go:{index + 1}")])
+    if index == 0:
+        rows += audio_row(kind)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
+def sleep_window_text(chat_id):
+    start, end = store.get_sleep_window(chat_id)
+    if start == (SLEEP_START_HOUR, 0) and end == (SLEEP_END_HOUR, 0):
+        return "من 11 ليلاً إلى 6 صباحاً"
+    return f"من {format_time(*start)} إلى {format_time(*end)}"
+
+
+async def ask_typed(chat, context, user, what, prompt, **extra):
+    """يطلب كتابة قيمة: في الخاص الرسالة التالية، وفي المجموعة رد مشرف على رسالة البوت (10 دقائق)."""
+    text = prompt + ("\nفي المجموعة: اكتبه ردًا على هذه الرسالة." if chat.type != "private" else "")
+    sent = await context.bot.send_message(chat.id, text)
+    pending = context.application.bot_data.setdefault("await_time", {})
+    pending[(chat.id, user.id)] = {"what": what, "expires": time.monotonic() + AWAIT_TIME_SECONDS,
+                                   "prompt_id": sent.message_id, **extra}
+
+
+TZDATA_MISSING_TEXT = (
+    "⚠️ لا أستطيع تتبع التوقيت الصيفي لـ{name} لأن قاعدة المناطق الزمنية غير مثبّتة على هذا الجهاز. "
+    "لم أغيّر أي إعداد عندك.\n\n"
+    "اختر «GMT يدوي ✍️» لكتابة الفرق بنفسك، أو ثبّت الحزمة بالأمر: pip install tzdata ثم أعد تشغيل البوت."
+)
+
+
+async def apply_tz(chat, context, spec, manual_cb=None):
+    """يحفظ توقيت المحادثة (للنوم والصباح والمساء) ويعيد جدولة أذكار الصباح والمساء.
+    يعيد النص، أو None إذا تعذّرت المنطقة (لا يُحفظ شيء ولا رجوع صامت للفرق القياسي)."""
+    if not zone_available(spec):
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("GMT يدوي ✍️", callback_data=manual_cb)]]) if manual_cb else None
+        await context.bot.send_message(chat.id, TZDATA_MISSING_TEXT.format(name=spec.get("label", "")), reply_markup=markup)
+        return None
+    store.register(chat.id, chat.title or "", chat.type)
+    store.set_tz(chat.id, spec)
+    schedule_daily(context.application, chat.id)
+    return spec_label(spec)
+
+
+async def enable_sleep(chat, context, spec):
+    label = await apply_tz(chat, context, spec, manual_cb="sl:man")
+    if label is None:
+        return
+    off = spec_offset_minutes(spec) or 0
+    store.set_sleep(chat.id, True, off / 60, label)
+    await context.bot.send_message(chat.id, SLEEP_ON_TEXT.format(label=label, window=sleep_window_text(chat.id)))
+
+
+async def apply_interval(chat, context, minutes, ik=None):
+    store.register(chat.id, chat.title or "", chat.type)
+    if ik is not None:
+        store.set_ikhtiyar(chat.id, ik, minutes)
+        schedule_for_chat(context.application, chat.id, replace=True)
+        await context.bot.send_message(chat.id, IKHTIYAR_DONE.format(dhikr=ADHKAR[ik], every=interval_phrase(minutes)))
+        return
+    store.set_interval(chat.id, minutes)
+    schedule_for_chat(context.application, chat.id, replace=True)
+    await context.bot.send_message(chat.id, f"✅ تم ضبط مدة التذكير: {interval_phrase(minutes)}.")
+
+
+async def open_daily_now(chat, context, kind):
+    """فتح الأذكار يدوياً من أولها (لا يتطلب تفعيل التذكير)."""
+    store.register(chat.id, chat.title or "", chat.type)
+    items = load_daily_items(kind)
+    if not items:
+        await context.bot.send_message(chat.id, NO_CONTENT_TEXT)
+        return
+    await context.bot.send_message(chat.id, render_daily_item(kind, 0), reply_markup=reading_markup(kind, 0, len(items)))
+
+
+def daily_status_text(chat_id, kind):
+    _, title, icon = DAILY_KINDS[kind]
+    cfg = store.get_daily(chat_id, kind)
+    tz = store.get_daily_tz(chat_id)
+    lines = [f"{icon} {title}"]
+    lines.append(f"الحالة: مفعّل، يصل الساعة {cfg['time']}" if cfg["on"] else "الحالة: غير مفعّل")
+    lines.append(f"الدولة: {tz[1]}" if tz else "الدولة: لم تُحدَّد بعد")
+    return "\n".join(lines)
+
+
+async def finish_daily_enable(chat, context, kind, time_str):
+    """يحفظ وقت الصباح أو المساء ويفعّله ويجدول، ثم يؤكد."""
+    store.register(chat.id, chat.title or "", chat.type)
+    store.set_daily(chat.id, kind, on=True, time_str=time_str)
+    schedule_daily(context.application, chat.id)
+    tz = store.get_daily_tz(chat.id)
+    text = f"✅ تم تفعيل {DAILY_KINDS[kind][1]} الساعة {time_str} ({tz[1]})."
+    parsed = parse_time(time_str)
+    if store.get_sleep_tz(chat.id) is not None and parsed and sleep_window_contains(parsed[0], chat.id, parsed[1]):
+        text += "\nملاحظة: هذا الوقت يقع ضمن وقت النوم المفعّل، وأذكار الصباح والمساء تصل في موعدها رغم ذلك."
+    await context.bot.send_message(chat.id, text, reply_markup=daily_kind_keyboard(chat.id, kind))
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """كل أزرار القوائم: توجيه حسب callback_data وتنفيذ الاختيار على المحادثة الحالية."""
+    query = update.callback_query
+    chat = update.effective_chat
+    if query is None or chat is None:
+        return
+    data = query.data or ""
+    bot = context.bot
+    if data.startswith("ow:"):   # أزرار المالك: خاص + معرّفه فقط، وغيره يُتجاهل بصمت
+        if is_owner(update):
+            await query.answer()
+            await owner_button(update, context, data)
+        else:
+            await query.answer()
+        return
+    if not await is_chat_admin(update, context):   # في المجموعات: كل الأزرار للمشرفين فقط
+        await query.answer(NOT_ADMIN_TEXT, show_alert=True)
+        return
+    await query.answer()
+
+    if data in ("menu:jum3a", "menu:normal"):
+        mode = MODE_JUM3A if data == "menu:jum3a" else MODE_NORMAL
+        store.register(chat.id, chat.title or "", chat.type)
+        store.set_mode(chat.id, mode)
+        schedule_for_chat(context.application, chat.id, replace=True)
+        await bot.send_message(chat.id, mode_confirm_text(chat.id, mode))
+
+    elif data == "menu:ik":
+        store.register(chat.id, chat.title or "", chat.type)
+        await bot.send_message(chat.id, IKHTIYAR_PROMPT, reply_markup=adhkar_keyboard())
+
+    elif data == "menu:sleep":
+        tz = store.get_sleep_tz(chat.id)
+        text = SLEEP_MENU_PROMPT if tz is None else (
+            f"😴 وقت النوم مفعّل حالياً: {store.get_sleep_label(chat.id)}، {sleep_window_text(chat.id)}\n\n{SLEEP_MENU_PROMPT}"
+        )
+        await bot.send_message(chat.id, text, reply_markup=sleep_menu_keyboard())
+
+    elif data == "sl:pick":
+        await bot.send_message(chat.id, SLEEP_TZ_PROMPT, reply_markup=sleep_tz_keyboard())
+
+    elif data.startswith("sl:tz:"):
+        try:
+            offset = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            return
+        store.register(chat.id, chat.title or "", chat.type)
+        store.set_sleep(chat.id, True, offset)
+        await bot.send_message(chat.id, SLEEP_ON_TEXT.format(label=sleep_tz_label(offset), window=sleep_window_text(chat.id)))
+
+    elif data.startswith("sl:c:"):
+        try:
+            index = int(data.rsplit(":", 1)[1])
+            spec = make_zone_spec(index)
+        except (ValueError, IndexError):
+            return
+        await enable_sleep(chat, context, spec)
+
+    elif data == "sl:man":
+        await ask_typed(chat, context, update.effective_user, "gmt", ASK_GMT_TEXT, ctx="sleep")
+
+    elif data == "sl:win":
+        store.register(chat.id, chat.title or "", chat.type)
+        await ask_typed(chat, context, update.effective_user, "window", ASK_WINDOW_TEXT)
+
+    elif data == "menu:int":
+        store.register(chat.id, chat.title or "", chat.type)
+        await bot.send_message(
+            chat.id,
+            INTERVAL_MENU_TEXT.format(current=interval_phrase(store.get_interval(chat.id))),
+            reply_markup=interval_menu_keyboard(),
+        )
+
+    elif data.startswith("int:set:"):
+        try:
+            minutes = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            return
+        if parse_minutes(str(minutes)) is None:
+            return
+        await apply_interval(chat, context, minutes)
+
+    elif data == "int:custom":
+        store.register(chat.id, chat.title or "", chat.type)
+        await ask_typed(chat, context, update.effective_user, "interval", ASK_INTERVAL_TEXT, ik=None)
+
+    elif data.startswith("ik:c:"):
+        try:
+            index = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            return
+        if not (0 <= index < len(ADHKAR)):
+            return
+        await ask_typed(chat, context, update.effective_user, "interval", ASK_INTERVAL_TEXT, ik=index)
+
+    elif data == "sl:off":
+        store.register(chat.id, chat.title or "", chat.type)
+        store.set_sleep(chat.id, False)
+        await bot.send_message(chat.id, SLEEP_OFF_TEXT)
+
+    elif data == "menu:daily":
+        store.register(chat.id, chat.title or "", chat.type)
+        await bot.send_message(chat.id, "🌅🌙 أذكار الصباح والمساء: اختر ما تريد:", reply_markup=daily_menu_keyboard(chat.id))
+
+    elif data.startswith("dz:"):
+        await on_daily_button(update, context, data)
+
+    elif data == "pz:toggle":
+        store.register(chat.id, chat.title or "", chat.type)
+        paused = not store.is_paused(chat.id)
+        store.set_paused(chat.id, paused)
+        await bot.send_message(
+            chat.id,
+            PAUSED_TEXT if paused else RESUMED_TEXT,
+            reply_markup=main_menu_keyboard(chat.id),
+        )
+
+    elif data.startswith("ik:a:"):
+        try:
+            index = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            return
+        if not (0 <= index < len(ADHKAR)):
+            return
+        text = f"اخترت: «{short(ADHKAR[index])}»\n\n{CHOOSE_INTERVAL_PROMPT}"
+        await bot.send_message(chat.id, text, reply_markup=interval_keyboard(index))
+
+    elif data.startswith("ik:i:"):
+        parts = data.split(":")
+        try:
+            index, minutes = int(parts[2]), int(parts[3])
+        except (IndexError, ValueError):
+            return
+        if not (0 <= index < len(ADHKAR)) or minutes not in INTERVAL_CHOICES:
+            return
+        store.register(chat.id, chat.title or "", chat.type)
+        store.set_ikhtiyar(chat.id, index, minutes)
+        schedule_for_chat(context.application, chat.id, replace=True)
+        await bot.send_message(chat.id, IKHTIYAR_DONE.format(dhikr=ADHKAR[index], every=interval_phrase(minutes)))
+
+
+async def on_daily_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str):
+    """أزرار أذكار الصباح والمساء: dz:<s|m>:<الإجراء>[:وسيط]"""
+    query = update.callback_query
+    chat = update.effective_chat
+    bot = context.bot
+    parts = data.split(":")
+    if len(parts) < 3 or parts[1] not in DAILY_KINDS:
+        return
+    kind, action = parts[1], parts[2]
+    arg = parts[3] if len(parts) > 3 else None
+    store.register(chat.id, chat.title or "", chat.type)
+
+    if action == "go":   # قراءة الأذكار واحداً واحداً
+        try:
+            index = int(arg)
+        except (TypeError, ValueError):
+            return
+        items = load_daily_items(kind)
+        text = render_daily_item(kind, index)
+        if text is None:
+            return
+        try:
+            await query.edit_message_text(text, reply_markup=reading_markup(kind, index, len(items)))
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                logger.warning("تعذّر تحديث رسالة الأذكار: %s", exc)
+        return
+
+    if action == "menu":
+        await bot.send_message(chat.id, daily_status_text(chat.id, kind), reply_markup=daily_kind_keyboard(chat.id, kind))
+
+    elif action == "on":
+        if not load_daily_items(kind):
+            await bot.send_message(chat.id, NO_CONTENT_TEXT)
+        elif store.get_daily_tz(chat.id) is None:
+            await bot.send_message(chat.id, "🌍 اختر دولتك أولاً:", reply_markup=country_keyboard(f"dz:{kind}:c", f"dz:{kind}:man"))
+        else:
+            await bot.send_message(chat.id, "🕒 اختر وقت الإرسال:", reply_markup=daily_time_keyboard(kind))
+
+    elif action == "off":
+        store.set_daily(chat.id, kind, on=False)
+        schedule_daily(context.application, chat.id)
+        await bot.send_message(chat.id, f"✅ تم تعطيل {DAILY_KINDS[kind][1]}.", reply_markup=daily_kind_keyboard(chat.id, kind))
+
+    elif action == "zone":
+        await bot.send_message(chat.id, "🌍 اختر دولتك:", reply_markup=country_keyboard(f"dz:{kind}:c", f"dz:{kind}:man"))
+
+    elif action == "c":   # اختيار الدولة
+        try:
+            spec = make_zone_spec(int(arg))
+        except (TypeError, ValueError, IndexError):
+            return
+        label = await apply_tz(chat, context, spec, manual_cb=f"dz:{kind}:man")
+        if label is None:
+            return
+        cfg = store.get_daily(chat.id, kind)
+        if cfg["time"]:
+            await bot.send_message(chat.id, f"✅ تم اختيار {label}.", reply_markup=daily_kind_keyboard(chat.id, kind))
+        else:
+            await bot.send_message(chat.id, "🕒 اختر وقت الإرسال:", reply_markup=daily_time_keyboard(kind))
+
+    elif action == "man":
+        await ask_typed(chat, context, update.effective_user, "gmt", ASK_GMT_TEXT, ctx="daily", kind=kind)
+
+    elif action == "time":
+        await bot.send_message(chat.id, "🕒 اختر وقت الإرسال:", reply_markup=daily_time_keyboard(kind))
+
+    elif action == "t":   # وقت جاهز مثل 0600
+        if store.get_daily_tz(chat.id) is None:
+            await bot.send_message(chat.id, "🌍 اختر دولتك أولاً:", reply_markup=country_keyboard(f"dz:{kind}:c", f"dz:{kind}:man"))
+            return
+        parsed = parse_time(f"{arg[:2]}:{arg[2:]}") if arg and len(arg) == 4 else None
+        if not parsed:
+            return
+        await finish_daily_enable(chat, context, kind, format_time(*parsed))
+
+    elif action == "custom":
+        if store.get_daily_tz(chat.id) is None:
+            await bot.send_message(chat.id, "🌍 اختر دولتك أولاً:", reply_markup=country_keyboard(f"dz:{kind}:c", f"dz:{kind}:man"))
+            return
+        await ask_typed(chat, context, update.effective_user, "time", "✍️ اكتب الوقت بنظام 24 ساعة، مثل 06:30 أو 18:15.", kind=kind)
+
+    elif action == "open":
+        await open_daily_now(chat, context, kind)
+
+    elif action == "aud":   # التسجيل الكامل عند الطلب فقط
+        entry = owner_store.audio(kind)
+        if not entry:
+            await bot.send_message(chat.id, "لا يوجد تسجيل لهذا القسم بعد.")
+            return
+        try:
+            await send_media_by_id(bot, chat.id, entry)
+        except TelegramError as exc:
+            logger.warning("تعذّر إرسال التسجيل إلى %s: %s", chat.id, sanitize(exc))
+            await bot.send_message(chat.id, "تعذّر إرسال التسجيل الآن.")
+            await notify_owner(bot, f"⚠️ تعذّر إرسال تسجيل {DAILY_KINDS[kind][1]} إلى {chat_label(chat.id)}: {str(exc)[:200]}. قد يلزم رفعه من جديد.", key=f"aud:{kind}", gap=3600)
+
+
+async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """إضافة البوت إلى مجموعة: الصورة + رسالة الشرح + قائمة الأزرار + بدء التذكير."""
+    message = update.effective_message
+    if not message or not message.new_chat_members:
+        return
+    bot_id = context.bot.id
+    for member in message.new_chat_members:
+        if member.id == bot_id:
+            chat = update.effective_chat
+            if store.register(chat.id, chat.title or "", chat.type):
+                schedule_for_chat(context.application, chat.id)
+                await notify_owner(context.bot, f"➕ أُضيف البوت: {chat_label(chat.id)}")
+                await send_welcome(context.bot, chat.id)
+            break
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """متابعة حالة البوت نفسه: تسجيله عند إضافته، وإلغاء التذكير عند طرده أو حظره."""
+    change = update.my_chat_member
+    chat = change.chat
+    active = (ChatMember.MEMBER, ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+    gone = (ChatMember.LEFT, ChatMember.BANNED)
+    old_status = change.old_chat_member.status
+    new_status = change.new_chat_member.status
+    if new_status in active and old_status not in active:
+        if store.register(chat.id, chat.title or "", chat.type):
+            schedule_for_chat(context.application, chat.id)
+            await notify_owner(context.bot, f"➕ أُضيف البوت: {chat_label(chat.id)}")
+            await send_welcome(context.bot, chat.id)
+    elif new_status in gone and old_status in active:
+        logger.info("أُزيل البوت أو حُظر في %s — سأوقف التذكير", chat.id)
+        forget_chat(context, chat.id)
+
+
+async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """إن كان المستخدم في انتظار كتابة وقت: يتحقق منه ويحفظه. يعيد True إن تعامل مع الرسالة."""
+    chat = update.effective_chat
+    user = update.effective_user
+    message = update.effective_message
+    if chat is None or user is None or message is None or not message.text:
+        return False
+    pending = context.application.bot_data.get("await_time", {})
+    state = pending.get((chat.id, user.id))
+    if not state:
+        return False
+    if time.monotonic() > state["expires"]:
+        pending.pop((chat.id, user.id), None)
+        return False
+    if chat.type != "private":
+        reply = message.reply_to_message
+        if reply is None or reply.message_id != state["prompt_id"]:
+            return False
+        if not await is_chat_admin(update, context):
+            return False
+    what = state.get("what", "time")
+    pending_key = (chat.id, user.id)
+    if what == "time":
+        parsed = parse_time(message.text)
+        if not parsed:
+            await message.reply_text("الوقت غير صحيح. اكتبه بنظام 24 ساعة مثل 06:30 أو 18:15.")
+            return True
+        pending.pop(pending_key, None)
+        await finish_daily_enable(chat, context, state["kind"], format_time(*parsed))
+    elif what == "interval":
+        minutes = parse_minutes(message.text)
+        if minutes is None:
+            await message.reply_text("العدد غير صحيح. اكتب رقماً صحيحاً من 1 فما فوق، مثل 7.")
+            return True
+        pending.pop(pending_key, None)
+        await apply_interval(chat, context, minutes, ik=state.get("ik"))
+    elif what == "window":
+        window = parse_window(message.text)
+        if not window:
+            await message.reply_text("لم أفهم الساعات. اكتب ساعتين مختلفتين، مثل: 22 6 أو 23:30 5:30.")
+            return True
+        pending.pop(pending_key, None)
+        store.register(chat.id, chat.title or "", chat.type)
+        store.set_sleep_window(chat.id, *window)
+        text = f"✅ ساعات النوم: {sleep_window_text(chat.id)}."
+        if store.get_sleep_tz(chat.id) is None:
+            text += "\nوقت النوم غير مفعّل بعد: فعّله من زر «وقت النوم» ليسري."
+        await context.bot.send_message(chat.id, text)
+    elif what == "gmt":
+        minutes = parse_gmt(message.text)
+        if minutes is None:
+            await message.reply_text("الفرق غير صحيح. اكتبه مثل +3 أو -5 أو +5:30 (من -12 إلى +14).")
+            return True
+        pending.pop(pending_key, None)
+        spec = {"gmt_minutes": minutes, "label": fmt_gmt_minutes(minutes)}
+        if state.get("ctx") == "sleep":
+            await enable_sleep(chat, context, spec)
+        else:
+            kind = state.get("kind", "s")
+            label = await apply_tz(chat, context, spec)
+            cfg = store.get_daily(chat.id, kind)
+            if cfg["time"]:
+                await context.bot.send_message(chat.id, f"✅ تم اختيار {label}.", reply_markup=daily_kind_keyboard(chat.id, kind))
+            else:
+                await context.bot.send_message(chat.id, "🕒 اختر وقت الإرسال:", reply_markup=daily_time_keyboard(kind))
+    else:
+        pending.pop(pending_key, None)
+        return False
+    return True
+
+
+async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """رسالة عادية في الخاص: إن كانت وقتاً مطلوباً تُعالج، وإلا تسجيل المرسل ضمن «من تعامل مع البوت» (بدون رد)."""
+    if is_owner(update) and await handle_owner_text(update, context):
+        return
+    if await handle_typed_time(update, context):
+        return
+    chat = update.effective_chat
+    user = update.effective_user
+    if store.register(chat.id, user.full_name if user else "", chat.type):
+        schedule_for_chat(context.application, chat.id)
+
+
+async def on_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """رد في مجموعة: يُعالج فقط إن كان وقتاً مطلوباً من مشرف."""
+    await handle_typed_time(update, context)
+
+
+# ============================== بدء التشغيل ==============================
+
+async def post_init(application: Application):
+    """تسجيل الأوامر عند تلجرام، ثم استعادة جداول المحادثات المحفوظة من الملف.
+    إعادة التشغيل لا ترسل رسائل: يستمر كل تذكير بعد مدته المعتادة، وتُعاد جدولة أذكار الصباح والمساء."""
+    commands = [
+        BotCommand("start", "شرح طريقة عمل البوت وبدء التذكير"),
+        BotCommand("jum3a", "نمط الجمعة: الصلاة على النبي ﷺ بالمدة المختارة"),
+        BotCommand("normal", "العودة إلى الأذكار المتنوعة بالمدة المختارة"),
+        BotCommand("ikhtiyar", "اختيار ذكر محدد يتكرر وحده مع مدة تكراره"),
+        BotCommand("sabah", "فتح أذكار الصباح"),
+        BotCommand("masaa", "فتح أذكار المساء"),
+    ]
+    await application.bot.set_my_commands(commands)
+    await application.bot.set_my_commands(commands, scope=BotCommandScopeAllGroupChats())
+    if OWNER_ID:
+        try:   # أمر /owner يظهر في قائمة المالك وحده
+            await application.bot.set_my_commands(commands + [BotCommand("owner", "لوحة المالك")], scope=BotCommandScopeChat(OWNER_ID))
+        except TelegramError as exc:
+            logger.warning("تعذّر تسجيل أمر المالك: %s", sanitize(exc))
+    bad = [k for k in store.chats if not zone_available(store.get_tz_spec(k))]
+    if bad:
+        logger.warning("قاعدة المناطق الزمنية غير متاحة: %d محادثة بمنطقة مسماة لن تُجدول أذكارها الصباحية/المسائية، وتذكيراتها مع وقت النوم المفعّل ستُوقَف حتى يُثبَّت tzdata (pip install tzdata).", len(bad))
+    logger.info("تم تسجيل الأوامر — ستظهر عند كتابة / في مربع الكتابة")
+
+    saved = store.all_chats()
+    logger.info("استعادة %d محادثة محفوظة من التشغيل السابق", len(saved))
+    for chat_id_str in saved:
+        chat_id = int(chat_id_str)
+        schedule_for_chat(application, chat_id)
+        schedule_daily(application, chat_id)
+
+    # نسخة احتياطية عند كل تشغيل ثم كل ساعة (تُتجاهل إن لم تتغير البيانات)
+    path = store.backup_now()
+    if path:
+        logger.info("نسخة احتياطية عند التشغيل: %s", path)
+    if store.last_error:
+        await notify_owner(application.bot, f"❌ فشل النسخ الاحتياطي عند التشغيل: {store.last_error}", key="backup-fail", gap=6 * 3600)
+    if store.startup_note:
+        await notify_owner(application.bot, "⚠️ " + store.startup_note)
+    application.job_queue.run_repeating(
+        backup_job, interval=BACKUP_EVERY_HOURS * 3600, first=BACKUP_EVERY_HOURS * 3600, name="auto-backup"
+    )
+
+
+def register_handlers(application):
+    """ربط جميع المعالجات بالتطبيق."""
+    # الأوامر
+    application.add_handler(CommandHandler("start", cmd_start))
+    application.add_handler(CommandHandler("jum3a", cmd_jum3a))
+    application.add_handler(CommandHandler("normal", cmd_normal))
+    application.add_handler(CommandHandler("ikhtiyar", cmd_ikhtiyar))
+    application.add_handler(CommandHandler("sabah", cmd_sabah))
+    application.add_handler(CommandHandler("masaa", cmd_masaa))
+    application.add_handler(CommandHandler("owner", cmd_owner, filters=filters.ChatType.PRIVATE))
+
+    # كل أزرار القوائم (الوضعان، اختيار ذكر محدد، وقت النوم، الإيقاف المؤقت)
+    application.add_handler(CallbackQueryHandler(on_button))
+
+    # إضافة البوت إلى مجموعة (رسالة دخول أعضاء جدد)
+    application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_bot_added))
+
+    # تغيّر حالة البوت نفسه: الإضافة/الطرده/الحظر — يغطي أيضاً حظر البوت في الخاص
+    application.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+
+    # صور وتسجيلات وملفات المالك (غير المالك يمرّ إلى المعالج العادي)
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VOICE | filters.AUDIO), on_owner_media))
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, on_owner_document))
+    application.add_error_handler(on_error)
+
+    # أي رسالة عادية في الخاص: تسجيل المرسل ضمن «من تعامل مع البوت»
+    application.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_private_message))
+
+    # رد مشرف في مجموعة على رسالة طلب الوقت
+    application.add_handler(MessageHandler(
+        filters.ChatType.GROUPS & filters.TEXT & filters.REPLY & ~filters.COMMAND, on_group_reply
+    ))
+
+
+def restore_test():
+    """اختبار استعادة حقيقي دون تشغيل البوت ودون المساس بالملف الحي: ينسخ أحدث نسخة احتياطية إلى مجلد مؤقت،
+    ثم يفتحها بنفس كلاس ChatStore الذي يستعمله البوت، ويقارنها بالبيانات الحالية."""
+    import shutil
+    live = ChatStore.__new__(ChatStore)
+    live.path, live.backup_dir, live.keep = DATA_FILE, BACKUP_DIR, BACKUP_KEEP
+    found = live.latest_valid_backup()
+    if not found:
+        print("❌ لا توجد نسخة احتياطية سليمة في", BACKUP_DIR)
+        return 1
+    path, chats = found
+    tmp = tempfile.mkdtemp(prefix="azkar_restore_")
+    try:
+        copy = os.path.join(tmp, "chats_data.json")
+        shutil.copyfile(path, copy)
+        restored = ChatStore(copy, os.path.join(tmp, "none"))
+        ok = restored.chats == chats and len(restored.chats) == len(chats)
+        try:
+            current = ChatStore._read_chats(DATA_FILE)
+        except (OSError, ValueError):
+            current = None
+        print(("✅" if ok else "❌"), "الاستعادة من", os.path.basename(path), "→", len(restored.chats), "محادثة")
+        if current is not None:
+            print("   البيانات الحالية:", len(current), "محادثة")
+            missing = [k for k in current if k not in restored.chats]
+            print("   محادثات في الحالية وليست في النسخة:", len(missing))
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    if "--restore-test" in sys.argv:
+        sys.exit(restore_test())
+    if "--backup-now" in sys.argv:
+        path = store.backup_now()
+        print("✅ نسخة جديدة:" if path else "ℹ️ لا حاجة لنسخة جديدة (لم تتغير البيانات أو السجل فارغ).", path or "")
+        sys.exit(0)
+    if not BOT_TOKEN or ":" not in BOT_TOKEN:
+        print("⚠️  توكن البوت غير مضبوط.")
+        print("1) احصل على التوكن من @BotFather في تلجرام.")
+        print("2) شغّل البوت بإحدى الطريقتين:")
+        print('   • لينكس/ماك:         BOT_TOKEN="123456:ABC-DEF..." python azkar_bot.py')
+        print('   • ويندوز PowerShell:  $env:BOT_TOKEN="123456:ABC-DEF..."; python azkar_bot.py')
+        print('   أو افتح الملف وضع التوكن مباشرة في السطر: BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()')
+        sys.exit(1)
+
+    application = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .build()
+    )
+
+    if application.job_queue is None:
+        print('⚠️  مكتبة الجدولة غير مثبتة. ثبّت المتطلبات بالأمر: pip install -r requirements.txt')
+        print('   أو: pip install "python-telegram-bot[job-queue]"')
+        sys.exit(1)
+
+    register_handlers(application)
+
+    logger.info("تشغيل البوت… (اضغط Ctrl+C للإيقاف)")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        level=logging.INFO,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    main()
