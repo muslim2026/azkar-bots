@@ -30,6 +30,8 @@ import re
 import sys
 import tempfile
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 
@@ -70,7 +72,7 @@ INTERVAL_CHOICES = (5, 10, 30)  # مدد التكرار المتاحة في /ikh
 # ملف حفظ المحادثات (يُنشأ تلقائياً بجانب هذا الملف) — لا تحذفه حتى يكمل التذكير بعد إعادة التشغيل
 # مجلد البيانات: بجانب هذا الملف افتراضياً (كالسابق). يمكن تغييره للتجربة عبر المتغير AZKAR_DATA_DIR.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.environ.get("AZKAR_DATA_DIR", "").strip() or SCRIPT_DIR
+DATA_DIR = os.environ.get("AZKAR_DATA_DIR", "").strip() or "/data"
 DATA_FILE = os.path.join(DATA_DIR, "chats_data.json")
 
 # النسخ الاحتياطي التلقائي: مجلد بجانب ملف البيانات، نسخة كل ساعة عند تغيّر البيانات، ونحتفظ بآخر 15
@@ -2338,6 +2340,8 @@ async def post_init(application: Application):
     application.job_queue.run_repeating(
         backup_job, interval=BACKUP_EVERY_HOURS * 3600, first=BACKUP_EVERY_HOURS * 3600, name="auto-backup"
     )
+    if os.environ.get("AZKAR_BACKUP_ENABLED", "false").strip().lower() in {"1", "true", "yes"}:
+        application.job_queue.run_repeating(encrypted_state_backup_job, interval=24 * 3600, first=60, name="external-encrypted-backup")
 
 
 def register_handlers(application):
@@ -2405,6 +2409,95 @@ def restore_test():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+def start_health_server():
+    """Expose an inexpensive liveness/readiness endpoint for Render's web service."""
+    port = int(os.environ.get("PORT", "10000"))
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/healthz":
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok\n")
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=server.serve_forever, name="health-http", daemon=True).start()
+    logger.info("health_server_started port=%s", port)
+
+
+def create_encrypted_state_archive(output_path):
+    """Pack the JSON bot state and encrypt directly to age, never writing plaintext archive."""
+    import shutil
+    import subprocess
+    recipient = os.environ.get("BACKUP_AGE_RECIPIENT", "").strip()
+    if not recipient.startswith("age1"):
+        raise RuntimeError("encrypted backup recipient is missing")
+    if not shutil.which("age"):
+        raise RuntimeError("age command is unavailable")
+    state_paths = [DATA_FILE, OWNER_FILE, CONTENT_FILE]
+    existing = [p for p in state_paths if os.path.isfile(p)]
+    if not existing:
+        raise RuntimeError("no JSON state files available to back up")
+    # The JSON state files are small. Stage a tar stream in memory, then age writes only ciphertext.
+    import io, tarfile
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for path in existing:
+            archive.add(path, arcname=os.path.basename(path), recursive=False)
+    process = subprocess.Popen(
+        ["age", "--encrypt", "--recipient", recipient, "--output", output_path],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        process.communicate(buffer.getvalue(), timeout=90)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        try: os.remove(output_path)
+        except OSError: pass
+        raise RuntimeError("age encryption timed out")
+    if process.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        try: os.remove(output_path)
+        except OSError: pass
+        raise RuntimeError("age encryption failed")
+
+
+async def encrypted_state_backup_job(context):
+    """Daily encrypted state export, opt-in only; fail closed and alert owner on errors."""
+    if os.environ.get("AZKAR_BACKUP_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
+        return
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    recipient = os.environ.get("BACKUP_AGE_RECIPIENT", "").strip()
+    if not token or not recipient.startswith("age1"):
+        logger.error("encrypted_state_backup_skipped: required environment is missing")
+        await notify_owner(context.bot, "⚠️ النسخ الاحتياطي المشفر متوقف: إعداد التشفير غير مكتمل.", key="external-backup-config", gap=86400)
+        return
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(dir=DATA_DIR, prefix="azkar-backup-", suffix=".tar.gz.age")
+        os.close(fd)
+        create_encrypted_state_archive(temp_path)
+        if os.path.getsize(temp_path) > 45 * 1024 * 1024:
+            raise RuntimeError("encrypted archive exceeds 45 MiB safety cap")
+        with open(temp_path, "rb") as encrypted_file:
+            await context.bot.send_document(chat_id=OWNER_ID, document=encrypted_file, filename="azkar-state-backup.tar.gz.age", caption="نسخة احتياطية مشفّرة لبيانات بوت الأذكار")
+        logger.info("encrypted_state_backup_sent bytes=%d", os.path.getsize(temp_path))
+    except Exception as exc:
+        logger.error("encrypted_state_backup_failed type=%s", type(exc).__name__)
+        await notify_owner(context.bot, "⚠️ تعذّر إرسال النسخة الاحتياطية المشفّرة. لن تُرسل أي نسخة غير مشفّرة.", key="external-backup-fail", gap=86400)
+    finally:
+        if temp_path:
+            try: os.remove(temp_path)
+            except OSError: pass
+
+
 def main():
     if "--restore-test" in sys.argv:
         sys.exit(restore_test())
@@ -2420,6 +2513,8 @@ def main():
         print('   • ويندوز PowerShell:  $env:BOT_TOKEN="123456:ABC-DEF..."; python azkar_bot.py')
         print('   أو افتح الملف وضع التوكن مباشرة في السطر: BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()')
         sys.exit(1)
+
+    start_health_server()
 
     application = (
         ApplicationBuilder()
