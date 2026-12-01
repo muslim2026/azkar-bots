@@ -1,0 +1,10 @@
+.git
+__pycache__
+*.pyc
+.env
+*.tar.gz
+*.age
+chats_data.json
+chats_backups/
+owner_settings.json
+owner_backups/

@@ -10,3 +10,9 @@ Telegram azkar bot scripts, one commit per version, oldest to newest:
 
 The token is read from the BOT_TOKEN environment variable. No secrets in the repo.
 The daily content stays inactive until "approved" in azkar_daily_content.json is set to true by the owner.
+
+## Render deployment files (added for a single web-service worker)
+
+The Render container runs `azkar_bot4.py` using the `BOT_TOKEN` secret and exposes `GET /healthz` on `PORT`. Chat configuration and owner settings live in `AZKAR_DATA_DIR` (default `/data`). The JSON source file `azkar_daily_content.json` is copied read-only with the app; its owner approval flag is kept as committed and is not changed by deployment. Render's free filesystem is ephemeral, so chat configuration will reset on container replacement unless an approved encrypted backup is available. The local hourly snapshots are not durable external backups.
+
+An optional daily export creates an in-memory tar stream of the JSON state, pipes it to `age` encryption, sends only the encrypted archive to the owner via Telegram, and removes the encrypted temporary file. It is disabled by default (`AZKAR_BACKUP_ENABLED=false`) and only activates when explicitly enabled with `BACKUP_AGE_RECIPIENT=age1...`; if the recipient or `age` is unavailable it fails closed, never sending plaintext. Test restoration/decryption before relying on it.
