@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends age ca-certific
     && mkdir -p /data && chown app:app /data
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY azkar_bot4.py azkar_daily_content.json ./
+COPY azkar_bot5.py azkar_daily_content.json ./
 RUN cp azkar_daily_content.json /data/azkar_daily_content.json && chown app:app /data/azkar_daily_content.json
 USER app
-CMD ["python", "azkar_bot4.py"]
+CMD ["python", "azkar_bot5.py"]
