@@ -125,6 +125,17 @@ ADHKAR = [
 # رسالة نمط الجمعة — تُرسل حرفياً كما هي كل 5 دقائق
 # ------------------------------------------------------------------
 JUM3A_TEXT = "صل على النبي ﷺ.. صل على الرسول.. أكثر من الصلاة على النبي.. يا رجل صل على النبي .. صل على النبي ولا تنس سورة الكهف .  صل على النبي يا رجل .. ما بالك سهوا عن الصلاة على النبي .. صل على النبي يا أخي"
+# عبارات نمط الجمعة: تُرسل عبارة واحدة في كل تذكير بالترتيب (لا عشوائياً) ثم تعود للأولى
+JUM3A_PHRASES = [
+    "صل على النبي ﷺ",
+    "صل على الرسول",
+    "أكثر من الصلاة على النبي",
+    "يا رجل صل على النبي",
+    "صل على النبي ولا تنس سورة الكهف",
+    "صل على النبي يا رجل",
+    "ما بالك سهوا عن الصلاة على النبي",
+    "صل على النبي يا أخي",
+]
 
 # ------------------------------------------------------------------
 # رسالة الشرح — الاستجابة التلقائية لـ /start ولإضافة البوت لمجموعة، تُرسل مرفقة بصورة الترحيب
@@ -507,10 +518,22 @@ class ChatStore:
             info = self.chats[k]
             info["mode"] = mode
             info.pop("chosen", None)
+            info.pop("jum3a_i", None)  # بدء دورة الجمعة من العبارة الأولى عند تغيير النمط
             info.setdefault("interval", 5)
         else:
             self.chats[k] = {"mode": mode, "title": "", "type": "unknown", "interval": 5}
         self.save()
+
+    def jum3a_index(self, chat_id):
+        """فهرس عبارة الجمعة التالية لهذه المحادثة (محفوظ في الملف ليبقى بعد إعادة التشغيل)."""
+        i = self.chats.get(self.key(chat_id), {}).get("jum3a_i", 0)
+        return i if isinstance(i, int) and 0 <= i < len(JUM3A_PHRASES) else 0
+
+    def advance_jum3a(self, chat_id):
+        info = self.chats.get(self.key(chat_id))
+        if info is not None:
+            info["jum3a_i"] = (self.jum3a_index(chat_id) + 1) % len(JUM3A_PHRASES)
+            self.save()
 
     def get_mode(self, chat_id):
         return self.chats.get(self.key(chat_id), {}).get("mode", MODE_NORMAL)
@@ -682,7 +705,7 @@ def reminder_text(chat_id):
     """النص المرسل حسب نمط المحادثة: ذكر عشوائي، رسالة الجمعة الحرفية، أو الذكر المحدد."""
     mode = store.get_mode(chat_id)
     if mode == MODE_JUM3A:
-        return JUM3A_TEXT
+        return JUM3A_PHRASES[store.jum3a_index(chat_id)]
     if mode == MODE_IKHTIYAR:
         index = store.chats.get(store.key(chat_id), {}).get("chosen")
         if isinstance(index, int) and 0 <= index < len(ADHKAR):
@@ -882,6 +905,8 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
     text = reminder_text(chat_id)
     try:
         await context.bot.send_message(chat_id=chat_id, text=text)
+        if store.get_mode(chat_id) == MODE_JUM3A:
+            store.advance_jum3a(chat_id)  # التالية في التذكير القادم
     except Forbidden:
         logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
         forget_chat(context, chat_id)
