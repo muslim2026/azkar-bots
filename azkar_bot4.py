@@ -1383,6 +1383,23 @@ async def owner_reply_to_user(update, context):
     return True
 
 
+async def run_broadcast(bot, text):
+    """إرسال رسالة المالك إلى كل المحادثات المسجلة بوتيرة هادئة، ثم تقرير بالنتيجة."""
+    targets = [k for k in list(store.chats) if k != str(OWNER_ID)]
+    ok, failed = 0, []
+    for k in targets:
+        try:
+            await bot.send_message(int(k), text)
+            ok += 1
+        except TelegramError as exc:
+            failed.append(f"{chat_label(k)}: {sanitize(exc)[:60]}")
+        await asyncio.sleep(0.2)
+    report = f"📢 انتهى الإرسال: وصلت إلى {ok} من {len(targets)} محادثة."
+    if failed:
+        report += f"\nتعذّر الإرسال إلى {len(failed)}:\n" + "\n".join(failed[:15])
+    await notify_owner(bot, report)
+
+
 def inbox_page_text(page):
     total = len(inbox.messages)
     if not total:
@@ -1642,7 +1659,7 @@ def owner_panel_keyboard():
         [InlineKeyboardButton("📊 الإحصاءات", callback_data="ow:st"), InlineKeyboardButton("🩺 حالة البوت", callback_data="ow:hl")],
         [InlineKeyboardButton("💾 نسخة احتياطية الآن", callback_data="ow:bk"), InlineKeyboardButton("♻️ استعادة نسخة", callback_data="ow:rs")],
         [InlineKeyboardButton("🖼️ الصورة والتسجيلات", callback_data="ow:md"), InlineKeyboardButton("📝 الرسالة والمحتوى", callback_data="ow:ct")],
-        [InlineKeyboardButton("📩 رسائل المستخدمين", callback_data="ow:ms:0")],
+        [InlineKeyboardButton("📩 رسائل المستخدمين", callback_data="ow:ms:0"), InlineKeyboardButton("📢 رسالة للجميع", callback_data="ow:bc")],
     ])
 
 
@@ -1783,6 +1800,19 @@ async def send_content_preview(bot, chat_id, data, label):
 async def handle_owner_text(update, context):
     """نص من المالك بينما ننتظر منه رسالة البداية الجديدة. يعيد True إن عالجه."""
     pend = _pending(context)
+    if "await_broadcast" in pend:
+        message, bot, chat = update.effective_message, context.bot, update.effective_chat
+        text = message.text or ""
+        pend.pop("await_broadcast", None)
+        if not text.strip() or len(text) > 4096:
+            await bot.send_message(chat.id, "النص فارغ أو أطول من 4096 حرفاً (أو ليس نصاً). لم يُرسل شيء.")
+            return True
+        _set_pending(context, "broadcast", text=text)
+        n = len([k for k in store.chats if k != str(OWNER_ID)])
+        await bot.send_message(chat.id, text)
+        await bot.send_message(chat.id, f"هذه الرسالة كما ستصل. ستُرسل إلى {n} محادثة (الخاص والمجموعات). أترسلها؟",
+                               reply_markup=confirm_keyboard("ow:bc2:ok", "✅ إرسال للجميع"))
+        return True
     if "await_start_text" not in pend:
         return False
     message, bot, chat = update.effective_message, context.bot, update.effective_chat
@@ -1811,8 +1841,19 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
     if act == "home":
         await say("لوحة المالك:", owner_panel_keyboard())
     elif act == "x":
-        pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None)
+        pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None); pend.pop("await_broadcast", None); pend.pop("broadcast", None)
         await say("أُلغي. لم يتغير شيء.")
+    elif act == "bc":
+        _set_pending(context, "await_broadcast")
+        await say("أرسل الآن نص الرسالة التي تريد إرسالها لجميع المحادثات (نص فقط، حتى 4096 حرفاً). سأعرضها لك قبل الإرسال.",
+                  InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+    elif act == "bc2":
+        item = pend.pop("broadcast", None)
+        if not item:
+            await say("لا رسالة معلّقة. ابدأ من «رسالة للجميع».")
+            return
+        context.application.create_task(run_broadcast(context.bot, item["text"]))
+        await say("بدأ الإرسال. سأخبرك بالنتيجة عند الانتهاء.")
     elif act == "ms":
         try:
             want = int(arg[0]) if arg else 0
