@@ -228,10 +228,10 @@ RESUMED_TEXT = "▶️ تم استئناف التذكير — سيكمل من ج
 # ------------------------------------------------------------------
 # زر لكل دولة وبجانبه فرق GMT. الدول وفروقها القياسية مأخوذة من قائمتك السابقة (GMT+0 إلى +3).
 # العمود الثالث: المنطقة الزمنية المسماة (IANA) فيتبدّل الفرق تلقائياً مع التوقيت الصيفي؛ None = فرق ثابت اخترته أنت.
-# (المغرب: منطقة Africa/Casablanca الحقيقية: GMT+1 معظم السنة وGMT+0 في رمضان. من أراد GMT+0 ثابتاً فزر «GMT يدوي».)
+# (المغرب: منذ 2026-09-20 توقيت GMT (UTC+0) دائماً بلا تبديل رمضان، بالمرسوم 2.26.530. منطقة Africa/Casablanca في tzdata 2026c+ تعكس ذلك.)
 COUNTRIES = (
     ("موريتانيا", 0, "Africa/Nouakchott"),
-    ("المغرب", 1, "Africa/Casablanca"),
+    ("المغرب", 0, "Africa/Casablanca"),
     ("الجزائر", 1, "Africa/Algiers"),
     ("تونس", 1, "Africa/Tunis"),
     ("مصر", 2, "Africa/Cairo"),
@@ -280,7 +280,7 @@ _ASR_CACHE = {}               # (المدينة، الدولة، التاريخ)
 _ASR_LAST = {}                # (المدينة، الدولة) -> آخر قيمة ناجحة، احتياط عند فشل الاتصال
 
 DST_COUNTRIES = ("مصر", "فلسطين", "لبنان")   # يتبدل فرقها صيفاً +1 تلقائياً
-AUTO_NOTE = {"مصر": "(صيفاً +3)", "فلسطين": "(صيفاً +3)", "لبنان": "(صيفاً +3)", "المغرب": "(رمضان 0)"}
+AUTO_NOTE = {"مصر": "(صيفاً +3)", "فلسطين": "(صيفاً +3)", "لبنان": "(صيفاً +3)"}
 AUTO_COUNTRIES = tuple(AUTO_NOTE)
 
 def gmt_text(offset):
@@ -315,6 +315,18 @@ def zone_available(spec):
         return False
 
 
+# مناطق تُثبَّت يدوياً لأن حزمة tzdata المثبتة تعطي فرقاً قديماً لها: المغرب (والصحراء) توقيت GMT ثابت (UTC+0) منذ 2026-09-20
+# (المرسوم 2.26.530، وتأكيد timeanddate.com وملف tzdata.zi نفسه). الحزمة المحمّلة تُرجع +1 فيُصحَّح هنا بدل الاعتماد عليها.
+FIXED_ZONE_OVERRIDES = {"Africa/Casablanca": 0, "Africa/El_Aaiun": 0}
+
+
+def zone_tzinfo(name):
+    """tzinfo لاسم منطقة IANA مع تثبيت المناطق المعروفة بتغيير حديث غير مطبّق في حزمة tzdata."""
+    if name in FIXED_ZONE_OVERRIDES:
+        return timezone(timedelta(minutes=FIXED_ZONE_OVERRIDES[name]))
+    return ZoneInfo(name)
+
+
 def spec_tzinfo(spec):
     """tzinfo للإعداد، أو None. لا رجوع صامت للفرق القياسي: إن تعذّرت المنطقة المسماة نعيد None."""
     if not isinstance(spec, dict):
@@ -323,7 +335,7 @@ def spec_tzinfo(spec):
         if not zone_available(spec):
             logger.warning("منطقة زمنية غير متاحة على هذا الجهاز: %s (ثبّت tzdata: pip install tzdata)", spec["zone"])
             return None
-        return ZoneInfo(spec["zone"])
+        return zone_tzinfo(spec["zone"])
     try:
         return timezone(timedelta(minutes=int(spec["gmt_minutes"])))
     except (KeyError, TypeError, ValueError):
@@ -381,7 +393,7 @@ def asr_fire_time(city, country, method, now_utc, fetch=fetch_asr_sync):
             return None
     tzname = first[1]
     try:
-        tz = ZoneInfo(tzname)
+        tz = zone_tzinfo(tzname)
     except Exception:   # noqa: BLE001
         return None
     local_today = now_utc.astimezone(tz).date()
