@@ -8,6 +8,8 @@ Telegram azkar bot scripts, one commit per version, oldest to newest:
 4. update package: azkar_daily_content.json, azkar_bot3.py
 5. azkar_bot4.py (Previous/Next buttons on morning and evening adhkar, same message edited in place) and the updated azkar_daily_content.json (21 morning, 19 evening; Ikhlas, Falaq and Nas are separate title items with "3 times")
 
+6. azkar_bot5.py (/sabah and /masaa show the activation menu when not activated and the adhkar directly when activated; evening adhkar are sent one hour after Asr in the capital of the user's country, from the AlAdhan API; Previous/Next flow unchanged)
+
 The token is read from the BOT_TOKEN environment variable. No secrets in the repo.
 The daily content stays inactive until "approved" in azkar_daily_content.json is set to true by the owner.
 
