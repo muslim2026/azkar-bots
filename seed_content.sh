@@ -22,4 +22,4 @@ else
   fi
 fi
 grep -o '"approved": *[a-z]*' "$DST" | head -1
-exec python azkar_bot5.py
+exec python azkar_bot6.py

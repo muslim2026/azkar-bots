@@ -1,2 +1,3 @@
 python-telegram-bot[job-queue]==22.8
 tzdata==2026.6
+hijri-converter==2.3.1
