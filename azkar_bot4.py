@@ -94,6 +94,7 @@ def _parse_owner_id():
 
 OWNER_ID = _parse_owner_id()
 OWNER_FILE = os.path.join(DATA_DIR, "owner_settings.json")      # صورة البداية والتسجيلات ونص البداية المعدّل
+INBOX_FILE = os.path.join(DATA_DIR, "user_messages.json")        # رسائل المستخدمين إلى المالك (آخر 200)
 OWNER_BACKUP_DIR = os.path.join(DATA_DIR, "owner_backups")      # نسخ سابقة من ملفات المالك والمحتوى
 
 # صورة الترحيب المرفقة برسالة /start وأول استخدام (ضعها بجانب هذا الملف بنفس الاسم)
@@ -124,7 +125,6 @@ ADHKAR = [
 # ------------------------------------------------------------------
 # رسالة نمط الجمعة — تُرسل حرفياً كما هي كل 5 دقائق
 # ------------------------------------------------------------------
-JUM3A_TEXT = "صل على النبي ﷺ.. صل على الرسول.. أكثر من الصلاة على النبي.. يا رجل صل على النبي .. صل على النبي ولا تنس سورة الكهف .  صل على النبي يا رجل .. ما بالك سهوا عن الصلاة على النبي .. صل على النبي يا أخي"
 # عبارات نمط الجمعة: تُرسل عبارة واحدة في كل تذكير بالترتيب (لا عشوائياً) ثم تعود للأولى
 JUM3A_PHRASES = [
     "صل على النبي ﷺ",
@@ -1257,6 +1257,147 @@ class OwnerSettings:
 owner_store = OwnerSettings(OWNER_FILE)
 
 
+# ---------- رسائل المستخدمين إلى المالك ----------
+INBOX_CAP = 200            # آخر 200 رسالة محفوظة، الأقدم يُحذف
+INBOX_MAP_CAP = 600        # روابط «رد المالك → المستخدم»
+INBOX_PAGE = 8
+INBOX_LIMIT_N, INBOX_LIMIT_SECONDS = 5, 600   # حد كل مستخدم: 5 رسائل لكل 10 دقائق تصل للمالك
+
+
+class UserInbox:
+    """يحفظ رسائل المستخدمين الخاصة (الاسم والمعرّف والنوع والنص والوقت) وربط رسائل المالك المحوّلة بأصحابها."""
+
+    def __init__(self, path):
+        self.path = path
+        self.messages = []
+        self.reply_map = {}
+        self.recent = {}   # user_id -> [monotonic times]
+        self.notified = set()
+        self.last_error = None
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data.get("messages"), list):
+                self.messages = data["messages"][-INBOX_CAP:]
+            if isinstance(data.get("map"), dict):
+                self.reply_map = {str(k): int(v) for k, v in data["map"].items()}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError, TypeError):
+            logger.exception("تعذّرت قراءة ملف رسائل المستخدمين")
+
+    def save(self):
+        try:
+            _atomic_write(self.path, json.dumps({"messages": self.messages, "map": self.reply_map}, ensure_ascii=False))
+            self.last_error = None
+        except OSError as exc:
+            self.last_error = str(exc)
+            logger.exception("فشل حفظ رسائل المستخدمين")
+
+    def allow(self, user_id):
+        """حد المعدل: يعيد True إن كان للرسالة أن تُحوَّل للمالك الآن."""
+        now = time.monotonic()
+        times = [t for t in self.recent.get(user_id, []) if now - t < INBOX_LIMIT_SECONDS]
+        ok = len(times) < INBOX_LIMIT_N
+        if ok:
+            times.append(now)
+        self.recent[user_id] = times
+        return ok
+
+    def add(self, user_id, name, username, kind, text, forwarded):
+        self.messages.append({
+            "id": user_id, "name": name, "username": username, "kind": kind,
+            "text": text[:500], "ts": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), "fwd": forwarded,
+        })
+        del self.messages[:-INBOX_CAP]
+        self.save()
+
+    def link(self, owner_msg_ids, user_id):
+        for mid in owner_msg_ids:
+            self.reply_map[str(mid)] = user_id
+        for k in list(self.reply_map)[:-INBOX_MAP_CAP]:
+            self.reply_map.pop(k, None)
+        self.save()
+
+
+inbox = UserInbox(INBOX_FILE)
+
+
+def message_kind(message):
+    for attr, label in (("photo", "صورة"), ("voice", "تسجيل صوتي"), ("audio", "مقطع صوتي"), ("video", "فيديو"),
+                        ("video_note", "فيديو دائري"), ("document", "ملف"), ("sticker", "ملصق"), ("animation", "صورة متحركة"),
+                        ("location", "موقع"), ("contact", "جهة اتصال"), ("poll", "استطلاع")):
+        if getattr(message, attr, None):
+            return label
+    return "نص"
+
+
+async def relay_user_message(update, context):
+    """رسالة خاصة من غير المالك: تُحفظ، وتُحوَّل للمالك مع اسم المرسل ومعرّفه، ثم شكر قصير محايد."""
+    message, user, bot = update.effective_message, update.effective_user, context.bot
+    if message is None or user is None or not OWNER_ID:
+        return
+    kind = message_kind(message)
+    text = message.text or message.caption or ""
+    username = user.username or ""
+    allowed = inbox.allow(user.id)
+    inbox.add(user.id, user.full_name, username, kind, text, allowed)
+    if not allowed:
+        if user.id not in inbox.notified:   # إشعار الانتظار مرة واحدة فقط
+            inbox.notified.add(user.id)
+            try:
+                await bot.send_message(user.id, "وصلتنا رسائلك. يرجى الانتظار قليلاً قبل إرسال المزيد.")
+            except TelegramError:
+                pass
+        return
+    inbox.notified.discard(user.id)
+    header = f"📩 رسالة من {sanitize(user.full_name)}" + (f" (@{username})" if username else "") + f"\nالمعرّف: {user.id}\nالنوع: {kind}\nللرد عليه: اضغط رد على هذه الرسالة أو على نسختها."
+    try:
+        head = await bot.send_message(OWNER_ID, header)
+        copy = await bot.copy_message(OWNER_ID, message.chat_id, message.message_id, reply_to_message_id=head.message_id)
+        inbox.link([head.message_id, copy.message_id], user.id)
+    except TelegramError:
+        logger.exception("تعذّر تحويل رسالة مستخدم إلى المالك")
+        return
+    if len(inbox.recent.get(user.id, [])) == 1:   # الشكر مرة واحدة في كل نافذة حد المعدل
+        try:
+            await bot.send_message(user.id, "وصلت رسالتك، شكراً لتواصلك.")
+        except TelegramError:
+            pass
+
+
+async def owner_reply_to_user(update, context):
+    """رد المالك على رسالة محوّلة: تُنسخ إلى صاحبها. يعيد True إن عولج."""
+    message = update.effective_message
+    target = message.reply_to_message if message else None
+    if target is None:
+        return False
+    user_id = inbox.reply_map.get(str(target.message_id))
+    if user_id is None:
+        return False
+    try:
+        await context.bot.copy_message(user_id, message.chat_id, message.message_id)
+        await context.bot.send_message(OWNER_ID, "✅ أُرسل ردّك.", reply_to_message_id=message.message_id)
+    except TelegramError as exc:
+        await context.bot.send_message(OWNER_ID, f"❌ تعذّر إرسال الرد: {sanitize(exc)}")
+    return True
+
+
+def inbox_page_text(page):
+    total = len(inbox.messages)
+    if not total:
+        return "لا رسائل من المستخدمين بعد.", 0, 1
+    pages = (total + INBOX_PAGE - 1) // INBOX_PAGE
+    page = max(0, min(page, pages - 1))
+    newest = inbox.messages[::-1][page * INBOX_PAGE:(page + 1) * INBOX_PAGE]
+    lines = [f"📩 رسائل المستخدمين (الأحدث أولاً، آخر {INBOX_CAP} فقط) - صفحة {page + 1}/{pages}، المجموع {total}"]
+    for m in newest:
+        who = sanitize(m.get("name") or "؟") + (f" @{m['username']}" if m.get("username") else "")
+        body = sanitize((m.get("text") or "").replace("\n", " "))[:120]
+        lines.append(f"\n• {who} | {m['id']} | {m['ts']} UTC\n  {m['kind']}" + (f": {body}" if body else ""))
+    return "\n".join(lines)[:4000], page, pages
+
+
 class Health:
     def __init__(self):
         self.started = datetime.now()
@@ -1501,6 +1642,7 @@ def owner_panel_keyboard():
         [InlineKeyboardButton("📊 الإحصاءات", callback_data="ow:st"), InlineKeyboardButton("🩺 حالة البوت", callback_data="ow:hl")],
         [InlineKeyboardButton("💾 نسخة احتياطية الآن", callback_data="ow:bk"), InlineKeyboardButton("♻️ استعادة نسخة", callback_data="ow:rs")],
         [InlineKeyboardButton("🖼️ الصورة والتسجيلات", callback_data="ow:md"), InlineKeyboardButton("📝 الرسالة والمحتوى", callback_data="ow:ct")],
+        [InlineKeyboardButton("📩 رسائل المستخدمين", callback_data="ow:ms:0")],
     ])
 
 
@@ -1565,6 +1707,8 @@ async def on_owner_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         await on_private_message(update, context)
         return
+    if await owner_reply_to_user(update, context):
+        return
     message, bot, chat = update.effective_message, context.bot, update.effective_chat
     if message.photo:
         best = message.photo[-1]
@@ -1599,6 +1743,8 @@ async def on_owner_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """ملف يرسله المالك: JSON للمحتوى يُفحص ويُعرض قبل الاعتماد."""
     if not is_owner(update):
         await on_private_message(update, context)
+        return
+    if await owner_reply_to_user(update, context):
         return
     message, bot, chat = update.effective_message, context.bot, update.effective_chat
     doc = message.document
@@ -1667,6 +1813,18 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
     elif act == "x":
         pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None)
         await say("أُلغي. لم يتغير شيء.")
+    elif act == "ms":
+        try:
+            want = int(arg[0]) if arg else 0
+        except ValueError:
+            want = 0
+        text, pg, pages = inbox_page_text(want)
+        row = []
+        if pg > 0:
+            row.append(InlineKeyboardButton("➡️ الأحدث", callback_data=f"ow:ms:{pg - 1}"))
+        if pg + 1 < pages:
+            row.append(InlineKeyboardButton("الأقدم ⬅️", callback_data=f"ow:ms:{pg + 1}"))
+        await say(text, InlineKeyboardMarkup([row] if row else []) if row else None)
     elif act == "st":
         await say(stats_text())
     elif act == "hl":
@@ -2327,14 +2485,19 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def on_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """رسالة عادية في الخاص: إن كانت وقتاً مطلوباً تُعالج، وإلا تسجيل المرسل ضمن «من تعامل مع البوت» (بدون رد)."""
-    if is_owner(update) and await handle_owner_text(update, context):
-        return
+    if is_owner(update):
+        if await owner_reply_to_user(update, context):
+            return
+        if await handle_owner_text(update, context):
+            return
     if await handle_typed_time(update, context):
         return
     chat = update.effective_chat
     user = update.effective_user
     if store.register(chat.id, user.full_name if user else "", chat.type):
         schedule_for_chat(context.application, chat.id)
+    if not is_owner(update):
+        await relay_user_message(update, context)
 
 
 async def on_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
