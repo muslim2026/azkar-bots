@@ -7,6 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends age ca-certific
     && mkdir -p /data && chown app:app /data
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY azkar_bot7.py azkar_daily_content.json seed_content.sh ./
+COPY azkar_bot8.py azkar_daily_content.json seed_content.sh ./
 USER app
 CMD ["sh", "/app/seed_content.sh"]
