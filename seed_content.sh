@@ -49,4 +49,4 @@ PY
 else
   echo "chats-seed: skipped"
 fi
-exec python azkar_bot7.py
+exec python azkar_bot8.py
