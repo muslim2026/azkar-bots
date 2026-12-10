@@ -49,7 +49,7 @@ from telegram import (
     InlineKeyboardMarkup,
     Update,
 )
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 try:
     from hijri_converter import Gregorian
 except ImportError:   # بدونها لا يعمل تذكير الأيام البيض فقط
@@ -1301,30 +1301,54 @@ def forget_chat(context, chat_id):
     notify_owner_later(context.bot, f"➖ أُزيلت المحادثة من السجل (حظر أو طرد أو اختفاء): {label}", key=f"gone:{chat_id}", gap=60)
 
 
+RETRY_DELAYS = (2, 5)  # ثوانٍ بين محاولات الإرسال عند أخطاء الشبكة (2 ثم 5)
+
+
 async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
-    """المهمة الدورية: ترسل الذكر المناسب لنمط المحادثة حسب مدتها، مع احترام الإيقاف المؤقت ووقت النوم."""
+    """المهمة الدورية: ترسل الذكر المناسب لنمط المحادثة حسب مدتها، مع احترام الإيقاف المؤقت ووقت النوم.
+    عند TimedOut/NetworkError تعيد المحاولة حتى 3 محاولات (2 ثم 5 ثوانٍ)، ولا تعيدها عند Forbidden أو BadRequest."""
     chat_id = context.job.chat_id
     if store.is_paused(chat_id):
+        logger.info("تخطّي التذكير إلى %s: الإيقاف المؤقت مفعّل (paused)", chat_id)
         return  # الإيقاف المؤقت: لا شيء يُرسل حتى الضغط على «استئناف التذكير»
     if sleep_active(chat_id):
+        logger.info("تخطّي التذكير إلى %s: وقت النوم (sleep)", chat_id)
         return  # وقت النوم: لا إرسال من 11 ليلاً إلى 6 صباحاً بتوقيت المحادثة
     text = reminder_text(chat_id)
-    try:
-        await context.bot.send_message(chat_id=chat_id, text=text)
-        if store.get_mode(chat_id) == MODE_JUM3A:
-            store.advance_jum3a(chat_id)  # التالية في التذكير القادم
-    except Forbidden:
-        logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
-        forget_chat(context, chat_id)
-    except BadRequest as exc:
-        lowered = str(exc).lower()
-        if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
-            logger.info("المحادثة %s لم تعد موجودة — سأوقف التذكير", chat_id)
+    attempts = len(RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        if attempt > 1:
+            await asyncio.sleep(RETRY_DELAYS[attempt - 2])
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=text)
+        except (TimedOut, NetworkError) as exc:
+            if attempt < attempts:
+                logger.warning("تعذر الإرسال إلى %s (محاولة %d من %d): %s — إعادة المحاولة بعد %d ثانية",
+                               chat_id, attempt, attempts, exc, RETRY_DELAYS[attempt - 1])
+                continue
+            logger.exception("تعذر الإرسال إلى %s بعد %d محاولات", chat_id, attempts)
+            return
+        except Forbidden:
+            logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
             forget_chat(context, chat_id)
+            return
+        except BadRequest as exc:
+            lowered = str(exc).lower()
+            if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
+                logger.info("المحادثة %s لم تعد موجودة — سأوقف التذكير", chat_id)
+                forget_chat(context, chat_id)
+            else:
+                logger.warning("تعذر الإرسال إلى %s: %s", chat_id, exc)
+            return
+        except TelegramError:
+            logger.exception("خطأ أثناء الإرسال إلى %s", chat_id)
+            return
         else:
-            logger.warning("تعذر الإرسال إلى %s: %s", chat_id, exc)
-    except TelegramError:
-        logger.exception("خطأ أثناء الإرسال إلى %s", chat_id)
+            logger.info("أُرسل التذكير إلى %s في %s", chat_id,
+                        datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            if store.get_mode(chat_id) == MODE_JUM3A:
+                store.advance_jum3a(chat_id)  # التالية في التذكير القادم
+            return
 
 
 async def send_daily_prompt(context: ContextTypes.DEFAULT_TYPE):
