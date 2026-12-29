@@ -3405,8 +3405,8 @@ def channel_owner_dm(title):
 
 
 def channel_dm_markup(cid):
+    """زر واحد فقط تحت رسالة التعريف: إيقاف هذه الرسالة (لا زر للإعدادات هنا)."""
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("📢 إعدادات القنوات", callback_data="ch:list"),
         InlineKeyboardButton("🔕 إيقاف هذه الرسالة", callback_data=f"chm:{cid}"),
     ]])
 
