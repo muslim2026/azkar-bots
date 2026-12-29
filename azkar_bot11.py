@@ -3050,8 +3050,13 @@ async def on_daily_button(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         text = render_daily_item(kind, index)
         if text is None:
             return
+        markup = reading_markup(kind, index, len(items))
         try:
-            await query.edit_message_text(text, reply_markup=reading_markup(kind, index, len(items)))
+            # الرسالة التلقائية قد تكون صورة بنص مرفق (caption)، فتُعدَّل بالـcaption لا بالـtext
+            if getattr(query.message, "photo", None) or getattr(query.message, "caption", None):
+                await query.edit_message_caption(caption=text, reply_markup=markup)
+            else:
+                await query.edit_message_text(text, reply_markup=markup)
         except BadRequest as exc:
             if "not modified" not in str(exc).lower():
                 logger.warning("تعذّر تحديث رسالة الأذكار: %s", exc)
