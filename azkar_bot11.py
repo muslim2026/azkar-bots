@@ -100,6 +100,7 @@ OWNER_ID = _parse_owner_id()
 OWNER_FILE = os.path.join(DATA_DIR, "owner_settings.json")      # صورة البداية والتسجيلات ونص البداية المعدّل
 INBOX_FILE = os.path.join(DATA_DIR, "user_messages.json")        # رسائل المستخدمين إلى المالك (آخر 200)
 OWNER_BACKUP_DIR = os.path.join(DATA_DIR, "owner_backups")      # نسخ سابقة من ملفات المالك والمحتوى
+ADDITIONS_FILE = os.path.join(DATA_DIR, "bot_additions.json")   # سجل من أضاف البوت إلى كل محادثة (تراكمي)
 
 # صورة الترحيب المرفقة برسالة /start وأول استخدام (ضعها بجانب هذا الملف بنفس الاسم)
 IMAGE_FILE = os.path.join(SCRIPT_DIR, "azkar_start_image.png")
@@ -3200,6 +3201,65 @@ async def on_fast_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         await ask_typed(chat, context, update.effective_user, "ftime", "✍️ اكتب الوقت بنظام 24 ساعة، مثل 19:30.", kind=kind)
 
 
+def _adder_fields(user):
+    """حقول من أضاف البوت: المعرّف والاسم الأول واسم المستخدم إن وجد."""
+    if user is None:
+        return {"id": None, "first_name": None, "username": None}
+    return {
+        "id": getattr(user, "id", None),
+        "first_name": getattr(user, "first_name", None),
+        "username": getattr(user, "username", None),
+    }
+
+
+def record_bot_addition(chat, actor):
+    """يضيف سطراً تراكمياً إلى bot_additions.json: من أضاف البوت ومتى. لا يرفع استثناءً أبداً."""
+    try:
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "chat_id": chat.id,
+            "chat_type": getattr(chat, "type", None),
+            "chat_title": getattr(chat, "title", None) or getattr(chat, "full_name", None) or getattr(chat, "username", None) or "",
+            "added_by": _adder_fields(actor),
+        }
+        entries = []
+        if os.path.exists(ADDITIONS_FILE):
+            try:
+                with open(ADDITIONS_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    entries = loaded
+            except Exception:
+                entries = []
+        entries.append(entry)
+        fd, tmp_path = tempfile.mkstemp(dir=DATA_DIR, prefix=".additions_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(entries, f, ensure_ascii=False, indent=1)
+            os.replace(tmp_path, ADDITIONS_FILE)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+            raise
+        logger.info("سُجّل من أضاف البوت في %s: %s (%s)", chat.id, entry["added_by"]["first_name"], entry["added_by"]["id"])
+        return entry
+    except Exception as exc:
+        logger.warning("تعذر تسجيل من أضاف البوت في %s: %s", getattr(chat, "id", "?"), exc)
+        return None
+
+
+def adder_label(user):
+    """نص قصير لمن أضاف البوت: الاسم (المعرّف) مع اسم المستخدم إن وجد."""
+    if user is None:
+        return "غير معروف"
+    name = (getattr(user, "first_name", None) or "").strip() or "غير معروف"
+    if getattr(user, "username", None):
+        name = f"{name} @{user.username}"
+    return f"{name} ({getattr(user, 'id', '?')})"
+
+
 async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """إضافة البوت إلى مجموعة: الصورة + رسالة الشرح + قائمة الأزرار + بدء التذكير."""
     message = update.effective_message
@@ -3209,9 +3269,11 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for member in message.new_chat_members:
         if member.id == bot_id:
             chat = update.effective_chat
+            actor = message.from_user
             if store.register(chat.id, chat.title or "", chat.type):
+                record_bot_addition(chat, actor)
                 schedule_for_chat(context.application, chat.id)
-                await notify_owner(context.bot, f"➕ أُضيف البوت: {chat_label(chat.id)}")
+                await notify_owner(context.bot, f"➕ أُضيف البوت: {chat_label(chat.id)} — بواسطة {adder_label(actor)}")
                 await send_welcome(context.bot, chat.id)
             break
 
@@ -3225,9 +3287,11 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     old_status = change.old_chat_member.status
     new_status = change.new_chat_member.status
     if new_status in active and old_status not in active:
+        actor = change.from_user
         if store.register(chat.id, chat.title or "", chat.type):
+            record_bot_addition(chat, actor)
             schedule_for_chat(context.application, chat.id)
-            await notify_owner(context.bot, f"➕ أُضيف البوت: {chat_label(chat.id)}")
+            await notify_owner(context.bot, f"➕ أُضيف البوت: {chat_label(chat.id)} — بواسطة {adder_label(actor)}")
             await send_welcome(context.bot, chat.id)
     elif new_status in gone and old_status in active:
         logger.info("أُزيل البوت أو حُظر في %s — سأوقف التذكير", chat.id)
