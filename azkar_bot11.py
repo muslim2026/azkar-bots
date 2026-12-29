@@ -3391,14 +3391,52 @@ async def find_chat_creator(bot, chat_id):
     return None
 
 
-def channel_owner_dm(chat, creator):
-    """نص رسالة المالك عند إضافة البوت إلى قناته."""
+def channel_owner_dm(title):
+    """رسالة تعريف واحدة لمالك القناة (ليست تنبيه عطل)."""
     return (
-        f"📢 أضفتني إلى قناة «{getattr(chat, 'title', None) or chat.id}».\n"
-        "يمكنك ضبط إعدادات القناة وحدها — الأوقات والمدة والنوع والإيقاف — بالأمر /qana "
-        "أو من زر «📢 إعدادات القنوات» في قائمتي.\n"
-        "إعدادات القناة منفصلة تماماً عن إعدادات محادثتك الخاصة، وكل واحدة بمعرّفها."
+        f"📢 أضفتُ قناتك «{title}» إلى بوت الأذكار.\n"
+        "يمكنك ضبط تذكيرات القناة من هنا، في محادثتك الخاصة معي: اضغط زر «📢 إعدادات القنوات» أو أرسل /qana.\n"
+        "إعدادات القناة منفصلة تماماً عن تذكيراتك الخاصة.\n"
+        "(لن أكرر هذه الرسالة.)"
     )
+
+
+def channel_dm_markup():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📢 إعدادات القنوات", callback_data="ch:list")]])
+
+
+async def announce_channel(bot, cid, info=None):
+    """يرسل رسالة التعريف لمالك القناة مرة واحدة فقط، ويحفظ announced=true في channels.json."""
+    reg = channels_registry()
+    entry = dict(info if info is not None else (reg.get(str(cid)) or {}))
+    if entry.get("announced") is True:
+        return False
+    creator = entry.get("creator_id")
+    if not creator or not has_private_chat(creator):
+        return False
+    title = entry.get("title") or chat_label(cid)
+    try:
+        await bot.send_message(chat_id=int(creator), text=channel_owner_dm(title),
+                               reply_markup=channel_dm_markup())
+    except TelegramError as exc:
+        logger.warning("تعذر إرسال رسالة تعريف القناة %s إلى %s: %s", cid, creator, sanitize(exc))
+        return False
+    entry["announced"] = True
+    entry["announced_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    reg[str(cid)] = entry
+    save_channels(reg)
+    logger.info("أُرسلت رسالة تعريف القناة %s إلى مالكها %s", cid, creator)
+    return True
+
+
+async def announce_pending_channels(bot):
+    """عند التشغيل: تعريف القنوات المسجّلة التي لم يُبلَّغ مالكها بعد (announced غير محفوظ)."""
+    reg = channels_registry()
+    for cid in list(reg.keys()):
+        entry = reg.get(cid) or {}
+        if entry.get("announced") is True:
+            continue
+        await announce_channel(bot, int(cid), entry)
 
 
 async def register_channel(bot, chat):
@@ -3417,11 +3455,7 @@ async def register_channel(bot, chat):
     reg[str(chat.id)] = entry
     save_channels(reg)
     logger.info("سُجّلت القناة %s (المالك %s)", chat.id, entry.get("creator_id"))
-    if creator and has_private_chat(creator["id"]):
-        try:
-            await bot.send_message(chat_id=creator["id"], text=channel_owner_dm(chat, creator))
-        except TelegramError as exc:
-            logger.warning("تعذر مراسلة مالك القناة %s: %s", creator["id"], sanitize(exc))
+    await announce_channel(bot, chat.id, entry)   # رسالة تعريف واحدة، لا تتكرر
     return entry
 
 
@@ -3956,6 +3990,10 @@ async def post_init(application: Application):
     if bad:
         logger.warning("قاعدة المناطق الزمنية غير متاحة: %d محادثة بمنطقة مسماة لن تُجدول أذكارها الصباحية/المسائية، وتذكيراتها مع وقت النوم المفعّل ستُوقَف حتى يُثبَّت tzdata (pip install tzdata).", len(bad))
     logger.info("تم تسجيل الأوامر — ستظهر عند كتابة / في مربع الكتابة")
+    try:   # تعريف مالكي القنوات المسجّلة مسبقاً (مرة واحدة فقط لكل قناة)
+        await announce_pending_channels(application.bot)
+    except Exception as exc:
+        logger.warning("تعذر تعريف القنوات المسجّلة: %s", exc)
 
     saved = store.all_chats()
     logger.info("استعادة %d محادثة محفوظة من التشغيل السابق", len(saved))
