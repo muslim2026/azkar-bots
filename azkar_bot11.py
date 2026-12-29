@@ -2861,6 +2861,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("ch:"):   # أزرار إعدادات القنوات: من الخاص، ولمالك القناة وحده
         await channel_button(update, context, data)
         return
+    if data.startswith("perm:"):  # أزرار تنبيه الصلاحيات: من الخاص، وللمرسَل إليه وحده
+        await perm_button(update, context, data)
+        return
     if data.startswith("ow:"):   # أزرار المالك: خاص + معرّفه فقط، وغيره يُتجاهل بصمت
         if is_owner(update):
             await query.answer()
@@ -3571,31 +3574,108 @@ def permission_problem(member, chat_info=None):
     return None
 
 
-def permission_alert_text(cid, reason):
+ALERT_REPEAT_SECONDS = 5 * 3600     # لا يتكرر تنبيه الصلاحيات أكثر من مرة كل 5 ساعات
+
+
+def last_adder_for(cid):
+    """معرّف من أضاف البوت إلى هذه المحادثة (من bot_additions.json)، أو None."""
+    try:
+        with open(ADDITIONS_FILE, "r", encoding="utf-8") as f:
+            entries = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(entries, list):
+        return None
+    for entry in reversed(entries):
+        try:
+            if int(entry.get("chat_id")) == int(cid):
+                return (entry.get("added_by") or {}).get("id")
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def chat_type_of(cid):
+    return (store.chats.get(store.key(cid)) or {}).get("type") or ""
+
+
+def is_channel_chat(cid, reason=None):
+    return reason == "post" or chat_type_of(cid) == "channel"
+
+
+def permission_alert_text(cid, reason, is_channel=None):
+    """نص التنبيه: مختلف بين القناة والمجموعة، ومختصر."""
     info = channels_registry().get(str(cid), {})
     title = info.get("title") or chat_label(cid)
-    if reason == "post":
-        fix = "افتح: إعدادات القناة ← المشرفون ← البوت ← تفعيل «نشر الرسائل»."
-        why = "البوت مشرف في القناة لكنه لا يملك صلاحية «نشر الرسائل»."
+    if is_channel is None:
+        is_channel = is_channel_chat(cid, reason)
+    if is_channel:
+        why = ("أنا مشرف في القناة لكن بلا صلاحية «نشر الرسائل»." if reason == "post"
+               else "أنا لست مشرفاً في القناة أو بلا صلاحية «نشر الرسائل».")
+        fix = "إعدادات القناة ← المشرفون ← البوت ← تفعيل «نشر الرسائل»."
     else:
-        fix = "أعطِ البوت صلاحية الإرسال (اجعله مشرفاً أو اسمح للأعضاء بالإرسال)."
-        why = "البوت لا يملك صلاحية إرسال الرسائل في هذه المحادثة."
-    return (f"⚠️ لا أستطيع الإرسال في «{title}» ({cid}).\n{why}\nما يلزم: {fix}\n"
-            "لن أكرر هذا التنبيه حتى تتغير الحالة.")
+        why = "أنا عضو عادي في المجموعة ولا أملك صلاحية الإرسال."
+        fix = "ترقية البوت مشرفاً مع صلاحية إرسال الرسائل (والصور)."
+    return (f"⚠️ لا أستطيع الإرسال في «{title}» ({cid}).\n{why}\n"
+            f"المطلوب: {fix}\n"
+            "سأذكّرك كل 5 ساعات حتى يُحلّ الأمر، أو أوقف التنبيه من الزر أدناه.")
+
+
+def permission_steps_text(cid, reason, is_channel=None):
+    """خطوات الحل المختصرة (زر «📋 الخطوات»)."""
+    info = channels_registry().get(str(cid), {})
+    title = info.get("title") or chat_label(cid)
+    if is_channel is None:
+        is_channel = is_channel_chat(cid, reason)
+    if is_channel:
+        return (f"خطوات الحل في القناة «{title}»:\n"
+                "١) افتح القناة ← إدارة ← المشرفون.\n"
+                "٢) اختر البوت.\n"
+                "٣) فعّل «نشر الرسائل» ثم احفظ.")
+    return (f"خطوات الحل في المجموعة «{title}»:\n"
+            "١) افتح المجموعة ← إدارة ← المشرفون.\n"
+            "٢) أضف البوت مشرفاً.\n"
+            "٣) فعّل «إرسال الرسائل» و«إرسال الصور» ثم احفظ.")
+
+
+def permission_alert_markup(cid):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔕 إيقاف هذا التنبيه", callback_data=f"perm:mute:{cid}"),
+        InlineKeyboardButton("📋 الخطوات", callback_data=f"perm:help:{cid}"),
+    ]])
+
+
+def _alert_entry(alerts, cid):
+    """توحيد شكل الحالة: {reason, last_sent, muted, target} مع دعم الشكل القديم (نص)."""
+    raw = alerts.get(str(cid))
+    if isinstance(raw, str):
+        return {"reason": raw, "last_sent": 0, "muted": False, "target": None}
+    if isinstance(raw, dict):
+        return {"reason": raw.get("reason"),
+                "last_sent": int(raw.get("last_sent") or 0),
+                "muted": bool(raw.get("muted")),
+                "target": raw.get("target")}
+    return {"reason": None, "last_sent": 0, "muted": False, "target": None}
 
 
 async def notify_target_for_chat(bot, cid):
-    """أول مالك/مشرف يمكن مراسلته على الخاص (بدأ البوت عنده)."""
+    """أول من يمكن مراسلته على الخاص: مالك القناة، ثم من أضاف البوت، ثم مالك المجموعة، ثم أول مشرف غير مخفي."""
     info = channels_registry().get(str(cid)) or {}
     creator = info.get("creator_id")
     if creator and has_private_chat(creator):
         return int(creator)
+    adder = last_adder_for(cid)
+    if adder and has_private_chat(adder):
+        return int(adder)
     try:
         admins = await bot.get_chat_administrators(chat_id=cid)
     except TelegramError as exc:
         logger.warning("تعذر قراءة مشرفي %s للتنبيه: %s", cid, sanitize(exc))
         return None
-    for member in admins or []:
+    admins = admins or []
+    ordered = [m for m in admins if getattr(m, "status", None) == ChatMember.OWNER] + \
+              [m for m in admins if getattr(m, "status", None) != ChatMember.OWNER]
+    for member in ordered:
         if getattr(member, "is_anonymous", False):
             continue
         user = getattr(member, "user", None)
@@ -3605,7 +3685,8 @@ async def notify_target_for_chat(bot, cid):
 
 
 async def check_permission_and_alert(bot, cid):
-    """بعد أخطاء متتالية: يتحقق فعلياً من الصلاحيات، وينبّه المالك مرة واحدة لكل حالة."""
+    """بعد 5 أخطاء متتالية: يتحقق من الصلاحيات فعلياً، وينبّه المالك/من أضاف البوت
+    مرة كل 5 ساعات على الأكثر، ويتوقف نهائياً إن ضغط «إيقاف هذا التنبيه»."""
     try:
         member = await bot.get_chat_member(chat_id=cid, user_id=bot.id)
     except TelegramError as exc:
@@ -3622,32 +3703,80 @@ async def check_permission_and_alert(bot, cid):
     if not reason:
         return None
     alerts = _load_json_dict(PERM_ALERTS_FILE)
-    if alerts.get(str(cid)) == reason:
-        return reason                     # سبق التنبيه لنفس الحالة
+    entry = _alert_entry(alerts, cid)
+    if entry["muted"]:
+        return reason                        # أوقفه المستخدم نهائياً لهذه المحادثة
+    now = int(time.time())
+    if entry["reason"] == reason and now - entry["last_sent"] < ALERT_REPEAT_SECONDS:
+        return reason                        # لم تمرّ 5 ساعات بعد
     target = await notify_target_for_chat(bot, cid)
     if target is None:
         return reason
+    channel = is_channel_chat(cid, reason)
     try:
-        await bot.send_message(chat_id=target, text=permission_alert_text(cid, reason))
+        await bot.send_message(chat_id=target,
+                               text=permission_alert_text(cid, reason, channel),
+                               reply_markup=permission_alert_markup(cid))
     except TelegramError as exc:
         logger.warning("تعذر إرسال تنبيه الصلاحيات إلى %s: %s", target, sanitize(exc))
         return reason
-    alerts[str(cid)] = reason
+    alerts[str(cid)] = {"reason": reason, "last_sent": now, "muted": False, "target": target}
     _save_json_dict(PERM_ALERTS_FILE, alerts)
     logger.info("أُرسل تنبيه صلاحيات لـ%s عن %s (%s)", target, cid, reason)
     return reason
 
 
+async def perm_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data):
+    """أزرار تنبيه الصلاحيات: إيقاف نهائي، أو إعادة الخطوات. من الخاص، وللمرسَل إليه وحده."""
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    bot = context.bot
+    if query is None or user is None or chat is None or chat.type != "private":
+        await query.answer()
+        return
+    parts = (data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    cid = None
+    if len(parts) > 2:
+        try:
+            cid = int(parts[2])
+        except ValueError:
+            cid = None
+    if cid is None:
+        await query.answer()
+        return
+    alerts = _load_json_dict(PERM_ALERTS_FILE)
+    entry = _alert_entry(alerts, cid)
+    if entry.get("target") and int(entry["target"]) != int(user.id):
+        await query.answer("هذا التنبيه ليس لك.", show_alert=True)
+        return
+    await query.answer()
+    if action == "mute":
+        alerts[str(cid)] = {"reason": entry.get("reason"), "last_sent": entry.get("last_sent") or 0,
+                            "muted": True, "target": user.id}
+        _save_json_dict(PERM_ALERTS_FILE, alerts)
+        await bot.send_message(chat.id, "🔕 تم. لن أرسل تنبيه الصلاحيات لهذه المحادثة بعد الآن.")
+        return
+    if action == "help":
+        await bot.send_message(chat.id, permission_steps_text(cid, entry.get("reason") or "send"))
+        return
+
+
 def note_send_ok(cid):
-    """نجاح الإرسال: تصفير عدّاد الأخطاء ومسح تنبيه الصلاحيات السابق."""
+    """نجاح الإرسال: تصفير العدّاد ومسح الحالة (مع الإبقاء على الإيقاف النهائي إن كان مفعّلاً)."""
     _fail_streak.pop(cid, None)
     alerts = _load_json_dict(PERM_ALERTS_FILE)
-    if str(cid) in alerts:
+    if str(cid) not in alerts:
+        return
+    entry = _alert_entry(alerts, cid)
+    if entry.get("muted"):
+        alerts[str(cid)] = {"muted": True, "target": entry.get("target")}
+    else:
         alerts.pop(str(cid), None)
-        try:
-            _save_json_dict(PERM_ALERTS_FILE, alerts)
-        except Exception:
-            pass
+    try:
+        _save_json_dict(PERM_ALERTS_FILE, alerts)
+    except Exception:
+        pass
 
 
 async def note_send_failure(bot, cid):
