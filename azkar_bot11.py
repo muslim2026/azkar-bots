@@ -3408,6 +3408,7 @@ async def register_channel(bot, chat):
     entry = dict(reg.get(str(chat.id)) or {})
     entry["title"] = getattr(chat, "title", None) or entry.get("title") or ""
     entry["username"] = getattr(chat, "username", None) or entry.get("username") or ""
+    entry["chat_type"] = getattr(chat, "type", None) or entry.get("chat_type") or ""
     entry.setdefault("added_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
     if creator:
         entry["creator_id"] = creator["id"]
@@ -3603,8 +3604,33 @@ def is_channel_chat(cid, reason=None):
     return reason == "post" or chat_type_of(cid) == "channel"
 
 
-def permission_alert_text(cid, reason, is_channel=None):
-    """نص التنبيه: مختلف بين القناة والمجموعة، ومختصر."""
+AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+
+
+def ar_num(n):
+    """الأرقام بالصيغة العربية الهندية (٧ بدل 7)."""
+    return str(int(n)).translate(AR_DIGITS)
+
+
+def human_since(seconds):
+    """صيغة بشرية للمدة: «٧ أيام» أو «٣ ساعات» أو «٤٠ دقيقة»."""
+    seconds = max(0, int(seconds))
+    days = seconds // 86400
+    if days >= 2:
+        return f"{ar_num(days)} أيام"
+    if days == 1:
+        return "يوم واحد"
+    hours = seconds // 3600
+    if hours >= 2:
+        return f"{ar_num(hours)} ساعات"
+    if hours == 1:
+        return "ساعة"
+    minutes = max(1, seconds // 60)
+    return f"{ar_num(minutes)} دقيقة"
+
+
+def permission_alert_text(cid, reason, is_channel=None, first_seen=None):
+    """نص التنبيه: مختلف بين القناة والمجموعة، ومختصر، ويذكر منذ متى المشكلة."""
     info = channels_registry().get(str(cid), {})
     title = info.get("title") or chat_label(cid)
     if is_channel is None:
@@ -3617,7 +3643,10 @@ def permission_alert_text(cid, reason, is_channel=None):
         why = "أنا عضو عادي في المجموعة أو لا أملك صلاحية الإرسال."
         fix = "ترقية البوت مشرفاً مع صلاحية إرسال الرسائل (والصور)."
     repeat = "كل ٥ ساعات" if not is_channel else "كل 5 ساعات"
-    return (f"⚠️ لا أستطيع الإرسال في «{title}» ({cid}).\n{why}\n"
+    since = ""
+    if first_seen:
+        since = f"المشكلة قائمة منذ {human_since(time.time() - int(first_seen))}.\n"
+    return (f"⚠️ لا أستطيع الإرسال في «{title}» ({cid}).\n{since}{why}\n"
             f"المطلوب: {fix}\n"
             f"سأذكّرك {repeat} حتى يُحلّ الأمر، أو أوقف التنبيه من الزر أدناه.")
 
@@ -3650,13 +3679,14 @@ def _alert_entry(alerts, cid):
     """توحيد شكل الحالة: {reason, last_sent, muted, target} مع دعم الشكل القديم (نص)."""
     raw = alerts.get(str(cid))
     if isinstance(raw, str):
-        return {"reason": raw, "last_sent": 0, "muted": False, "target": None}
+        return {"reason": raw, "last_sent": 0, "muted": False, "target": None, "first_seen": 0}
     if isinstance(raw, dict):
         return {"reason": raw.get("reason"),
                 "last_sent": int(raw.get("last_sent") or 0),
                 "muted": bool(raw.get("muted")),
-                "target": raw.get("target")}
-    return {"reason": None, "last_sent": 0, "muted": False, "target": None}
+                "target": raw.get("target"),
+                "first_seen": int(raw.get("first_seen") or 0)}
+    return {"reason": None, "last_sent": 0, "muted": False, "target": None, "first_seen": 0}
 
 
 async def notify_target_for_chat(bot, cid):
@@ -3714,14 +3744,16 @@ async def check_permission_and_alert(bot, cid):
     if target is None:
         return reason
     channel = is_channel_chat(cid, reason)
+    first_seen = int(entry.get("first_seen") or now)   # يثبت عند أول رصد ولا يتغير بعدها
     try:
         await bot.send_message(chat_id=target,
-                               text=permission_alert_text(cid, reason, channel),
+                               text=permission_alert_text(cid, reason, channel, first_seen),
                                reply_markup=permission_alert_markup(cid))
     except TelegramError as exc:
         logger.warning("تعذر إرسال تنبيه الصلاحيات إلى %s: %s", target, sanitize(exc))
         return reason
-    alerts[str(cid)] = {"reason": reason, "last_sent": now, "muted": False, "target": target}
+    alerts[str(cid)] = {"reason": reason, "last_sent": now, "muted": False,
+                        "target": target, "first_seen": first_seen}
     _save_json_dict(PERM_ALERTS_FILE, alerts)
     logger.info("أُرسل تنبيه صلاحيات لـ%s عن %s (%s)", target, cid, reason)
     return reason
@@ -3754,7 +3786,7 @@ async def perm_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data):
     await query.answer()
     if action == "mute":
         alerts[str(cid)] = {"reason": entry.get("reason"), "last_sent": entry.get("last_sent") or 0,
-                            "muted": True, "target": user.id}
+                            "muted": True, "target": user.id, "first_seen": entry.get("first_seen") or 0}
         _save_json_dict(PERM_ALERTS_FILE, alerts)
         await bot.send_message(chat.id, "🔕 تم. لن أرسل تنبيه الصلاحيات لهذه المحادثة بعد الآن.")
         return
@@ -3771,7 +3803,8 @@ def note_send_ok(cid):
         return
     entry = _alert_entry(alerts, cid)
     if entry.get("muted"):
-        alerts[str(cid)] = {"muted": True, "target": entry.get("target")}
+        alerts[str(cid)] = {"muted": True, "target": entry.get("target"),
+                            "first_seen": entry.get("first_seen") or 0}
     else:
         alerts.pop(str(cid), None)
     try:
