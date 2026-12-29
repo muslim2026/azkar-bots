@@ -101,6 +101,8 @@ OWNER_FILE = os.path.join(DATA_DIR, "owner_settings.json")      # صورة ال�
 INBOX_FILE = os.path.join(DATA_DIR, "user_messages.json")        # رسائل المستخدمين إلى المالك (آخر 200)
 OWNER_BACKUP_DIR = os.path.join(DATA_DIR, "owner_backups")      # نسخ سابقة من ملفات المالك والمحتوى
 ADDITIONS_FILE = os.path.join(DATA_DIR, "bot_additions.json")   # سجل من أضاف البوت إلى كل محادثة (تراكمي)
+CHANNELS_FILE = os.path.join(DATA_DIR, "channels.json")        # سجل القنوات ومالكيها
+PERM_ALERTS_FILE = os.path.join(DATA_DIR, "perm_alerts.json")    # آخر تنبيه صلاحيات لكل محادثة (لمنع التكرار)
 
 # صورة الترحيب المرفقة برسالة /start وأول استخدام (ضعها بجانب هذا الملف بنفس الاسم)
 IMAGE_FILE = os.path.join(SCRIPT_DIR, "azkar_start_image.png")
@@ -1328,6 +1330,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
                                chat_id, attempt, attempts, exc, RETRY_DELAYS[attempt - 1])
                 continue
             logger.exception("تعذر الإرسال إلى %s بعد %d محاولات", chat_id, attempts)
+            await note_send_failure(context.bot, chat_id)
             return
         except Forbidden:
             logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
@@ -1340,13 +1343,16 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
                 forget_chat(context, chat_id)
             else:
                 logger.warning("تعذر الإرسال إلى %s: %s", chat_id, exc)
+                await note_send_failure(context.bot, chat_id)
             return
         except TelegramError:
             logger.exception("خطأ أثناء الإرسال إلى %s", chat_id)
+            await note_send_failure(context.bot, chat_id)
             return
         else:
             logger.info("أُرسل التذكير إلى %s في %s", chat_id,
                         datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            note_send_ok(chat_id)
             if store.get_mode(chat_id) == MODE_JUM3A:
                 store.advance_jum3a(chat_id)  # التالية في التذكير القادم
             return
@@ -1455,7 +1461,8 @@ def main_menu_keyboard(chat_id):
         "👥 الإعدادات لجميع الأعضاء: مفعّلة (المشرف يوقفها)" if store.open_settings(chat_id) else "👥 السماح لجميع الأعضاء بتعديل الإعدادات",
         callback_data="grp:close" if store.open_settings(chat_id) else "grp:open")]] if store.is_group(chat_id) else []) + [
         [InlineKeyboardButton(pause_label, callback_data="pz:toggle")],
-    ])
+    ] + ([[InlineKeyboardButton("📢 إعدادات القنوات", callback_data="ch:list")]]
+         if channels_for_user(chat_id) else []))
 
 
 def adhkar_keyboard():
@@ -2851,6 +2858,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = query.data or ""
     bot = context.bot
+    if data.startswith("ch:"):   # أزرار إعدادات القنوات: من الخاص، ولمالك القناة وحده
+        await channel_button(update, context, data)
+        return
     if data.startswith("ow:"):   # أزرار المالك: خاص + معرّفه فقط، وغيره يُتجاهل بصمت
         if is_owner(update):
             await query.answer()
@@ -3298,6 +3308,356 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         forget_chat(context, chat.id)
 
 
+# ============================== القنوات ==============================
+# إعدادات كل قناة محفوظة بمعرّفها في chats_data.json، منفصلة تماماً عن محادثة المالك الخاصة.
+# المالك (creator) يُبلَّغ مرة واحدة عند إضافة البوت إلى قناته، ويتحكم من الخاص بالأمر /qana أو زر «📢 إعدادات القنوات».
+
+FAIL_STREAK_LIMIT = 5          # عدد الأخطاء المتتالية قبل فحص سبب المنع فعلياً
+_fail_streak = {}              # chat_id -> عدد الأخطاء المتتالية (في الذاكرة فقط)
+
+
+def _load_json_dict(path):
+    """قراءة قاموس JSON من الملف، أو {} عند أي مشكلة. لا يرفع استثناءً."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_json_dict(path, data):
+    """كتابة قاموس JSON بكتابة آمنة (ملف مؤقت ثم os.replace)."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".ch_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def channels_registry():
+    """سجل القنوات: {"<chat_id>": {"title", "username", "creator_id", "creator_name", "creator_username", "added_at"}}."""
+    return _load_json_dict(CHANNELS_FILE)
+
+
+def save_channels(reg):
+    _save_json_dict(CHANNELS_FILE, reg)
+
+
+def channels_for_user(user_id):
+    """قنوات هذا المستخدم (التي أضاف البوت إليها) كقائمة (chat_id, info)."""
+    out = []
+    for cid, info in channels_registry().items():
+        try:
+            if int(info.get("creator_id") or 0) == int(user_id):
+                out.append((int(cid), info))
+        except (TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda x: x[1].get("added_at") or "")
+
+
+def has_private_chat(user_id):
+    """هل بدأ هذا المستخدم البوت على الخاص؟ (أي يستطيع البوت مراسلته)."""
+    if not user_id:
+        return False
+    entry = store.chats.get(store.key(user_id))
+    return bool(entry) and entry.get("type") == "private"
+
+
+async def find_chat_creator(bot, chat_id):
+    """مالك القناة (creator) عبر getChatAdministrators، أو None."""
+    try:
+        admins = await bot.get_chat_administrators(chat_id=chat_id)
+    except TelegramError as exc:
+        logger.warning("تعذر قراءة مشرفي %s: %s", chat_id, sanitize(exc))
+        return None
+    for member in admins or []:
+        if getattr(member, "status", None) == ChatMember.OWNER:
+            user = getattr(member, "user", None)
+            if user is None:
+                continue
+            return {"id": user.id, "first_name": user.first_name or "", "username": user.username or ""}
+    return None
+
+
+def channel_owner_dm(chat, creator):
+    """نص رسالة المالك عند إضافة البوت إلى قناته."""
+    return (
+        f"📢 أضفتني إلى قناة «{getattr(chat, 'title', None) or chat.id}».\n"
+        "يمكنك ضبط إعدادات القناة وحدها — الأوقات والمدة والنوع والإيقاف — بالأمر /qana "
+        "أو من زر «📢 إعدادات القنوات» في قائمتي.\n"
+        "إعدادات القناة منفصلة تماماً عن إعدادات محادثتك الخاصة، وكل واحدة بمعرّفها."
+    )
+
+
+async def register_channel(bot, chat):
+    """يسجّل القناة ومالكها، ويرسل للمالك على الخاص إن كان قد بدأ البوت."""
+    creator = await find_chat_creator(bot, chat.id)
+    reg = channels_registry()
+    entry = dict(reg.get(str(chat.id)) or {})
+    entry["title"] = getattr(chat, "title", None) or entry.get("title") or ""
+    entry["username"] = getattr(chat, "username", None) or entry.get("username") or ""
+    entry.setdefault("added_at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    if creator:
+        entry["creator_id"] = creator["id"]
+        entry["creator_name"] = creator.get("first_name") or ""
+        entry["creator_username"] = creator.get("username") or ""
+    reg[str(chat.id)] = entry
+    save_channels(reg)
+    logger.info("سُجّلت القناة %s (المالك %s)", chat.id, entry.get("creator_id"))
+    if creator and has_private_chat(creator["id"]):
+        try:
+            await bot.send_message(chat_id=creator["id"], text=channel_owner_dm(chat, creator))
+        except TelegramError as exc:
+            logger.warning("تعذر مراسلة مالك القناة %s: %s", creator["id"], sanitize(exc))
+    return entry
+
+
+async def on_channel_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """إضافة البوت إلى قناة: تسجيلها ومراسلة مالكها. لا يمسّ معالج المجموعات."""
+    change = getattr(update, "my_chat_member", None)
+    if change is None:
+        return
+    chat = getattr(change, "chat", None)
+    if chat is None or getattr(chat, "type", "") != "channel":
+        return
+    active = (ChatMember.MEMBER, ChatMember.ADMINISTRATOR, ChatMember.OWNER)
+    if change.new_chat_member.status not in active or change.old_chat_member.status in active:
+        return
+    await register_channel(context.bot, chat)
+
+
+def channel_panel(cid):
+    """نص ولوحة إعدادات قناة واحدة (من الخاص)."""
+    info = channels_registry().get(str(cid), {})
+    title = info.get("title") or chat_label(cid)
+    paused = store.is_paused(cid)
+    ds = store.get_daily(cid, "s")
+    dm = store.get_daily(cid, "m")
+    text = (
+        f"⚙️ إعدادات القناة: {title}\n"
+        f"• المدة: كل {store.get_interval(cid)} دقيقة\n"
+        f"• النوع: {'وضع الجمعة' if store.get_mode(cid) == MODE_JUM3A else 'الوضع العادي'}\n"
+        f"• التذكير: {'موقوف مؤقتاً' if paused else 'يعمل'}\n"
+        f"• الصباح: {'مفعّل ' + ds['time'] if ds['on'] else 'متوقف'}\n"
+        f"• المساء: {'مفعّل ' + dm['time'] if dm['on'] else 'متوقف'}"
+    )
+    rows = [
+        [InlineKeyboardButton("▶️ استئناف التذكير" if paused else "⏸️ إيقاف مؤقت", callback_data=f"ch:pz:{cid}")],
+        [InlineKeyboardButton(f"{m} دقيقة", callback_data=f"ch:in:{cid}:{m}") for m in INTERVAL_CHOICES],
+        [InlineKeyboardButton("وضع الجمعة", callback_data=f"ch:md:{cid}:j"),
+         InlineKeyboardButton("الوضع العادي", callback_data=f"ch:md:{cid}:n")],
+        [InlineKeyboardButton("إيقاف الصباح" if ds["on"] else "تشغيل الصباح", callback_data=f"ch:ds:{cid}"),
+         InlineKeyboardButton("إيقاف المساء" if dm["on"] else "تشغيل المساء", callback_data=f"ch:dm:{cid}")],
+        [InlineKeyboardButton("🕒 وقت الصباح", callback_data=f"ch:ts:{cid}"),
+         InlineKeyboardButton("🕒 وقت المساء", callback_data=f"ch:tm:{cid}")],
+        [InlineKeyboardButton("↩️ رجوع إلى القنوات", callback_data="ch:list")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def channels_list_markup(user_id):
+    entries = channels_for_user(user_id)
+    if not entries:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(info.get("title") or str(cid), callback_data=f"ch:op:{cid}")]
+                                 for cid, info in entries])
+
+
+async def cmd_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """أمر /qana: قائمة قنوات المستخدم وإعداداتها."""
+    user, chat = update.effective_user, update.effective_chat
+    if user is None or chat is None or chat.type != "private":
+        return
+    markup = channels_list_markup(user.id)
+    if markup is None:
+        await context.bot.send_message(
+            chat.id, "لا توجد قنوات مسجّلة باسمك بعد. أضفني مشرفاً إلى قناتك ثم اكتب /qana.")
+        return
+    await context.bot.send_message(chat.id, "📢 قنواتك — اختر واحدة لضبط إعداداتها:", reply_markup=markup)
+
+
+async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data):
+    """أزرار إعدادات القنوات (ch:...) — من الخاص فقط، ولمالك القناة وحده."""
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    bot = context.bot
+    if query is None or user is None or chat is None or chat.type != "private":
+        await query.answer()
+        return
+    parts = (data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "list":
+        markup = channels_list_markup(user.id)
+        await query.answer()
+        if markup is None:
+            await bot.send_message(chat.id, "لا توجد قنوات مسجّلة باسمك بعد.")
+        else:
+            await bot.send_message(chat.id, "📢 قنواتك — اختر واحدة:", reply_markup=markup)
+        return
+    cid = None
+    if len(parts) > 2:
+        try:
+            cid = int(parts[2])
+        except ValueError:
+            cid = None
+    if cid is None:
+        await query.answer()
+        return
+    info = channels_registry().get(str(cid)) or {}
+    try:
+        mine = int(info.get("creator_id") or 0) == int(user.id)
+    except (TypeError, ValueError):
+        mine = False
+    if not mine:
+        await query.answer("هذه القناة ليست لك.", show_alert=True)
+        return
+    await query.answer()
+    store.register(cid, info.get("title") or "", "channel")   # القناة مسجّلة دائماً قبل التعديل
+    if action == "op":
+        text, markup = channel_panel(cid)
+        await bot.send_message(chat.id, text, reply_markup=markup)
+        return
+    if action == "pz":
+        store.set_paused(cid, not store.is_paused(cid))
+    elif action == "in" and len(parts) > 3 and parts[3].isdigit():
+        store.set_interval(cid, int(parts[3]))
+        schedule_for_chat(context.application, cid, replace=True)
+    elif action == "md" and len(parts) > 3:
+        store.set_mode(cid, MODE_JUM3A if parts[3] == "j" else MODE_NORMAL)
+        schedule_for_chat(context.application, cid, replace=True)
+    elif action in ("ds", "dm"):
+        kind = "s" if action == "ds" else "m"
+        cfg = store.get_daily(cid, kind)
+        store.set_daily(cid, kind, on=not cfg["on"],
+                        time_str=cfg["time"] or DEFAULT_DAILY_TIMES.get(kind))
+        schedule_daily(context.application, cid)
+    elif action in ("ts", "tm"):
+        kind = "s" if action == "ts" else "m"
+        presets = ("04:00", "05:00", "06:00", "07:00", "08:00") if kind == "s" else (
+            "16:00", "17:00", "18:00", "19:00", "20:00", "21:00")
+        rows = [[InlineKeyboardButton(t, callback_data=f"ch:tv:{cid}:{kind}:{t}")] for t in presets]
+        await bot.send_message(chat.id, "اختر الوقت:", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    elif action == "tv" and len(parts) > 4:
+        store.set_daily(cid, parts[3], time_str=parts[4])
+        schedule_daily(context.application, cid)
+    text, markup = channel_panel(cid)
+    await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
+
+
+def permission_problem(member, chat_info=None):
+    """يحدد سبب المنع من حالة عضوية البوت: 'post' أو 'send' أو None."""
+    status = getattr(member, "status", None)
+    if status in (ChatMember.ADMINISTRATOR, ChatMember.OWNER):
+        if getattr(member, "can_post_messages", None) is False:
+            return "post"
+        if getattr(member, "can_send_messages", None) is False:
+            return "send"
+        return None
+    if status == ChatMember.RESTRICTED:
+        return "send" if getattr(member, "can_send_messages", None) is False else None
+    perms = getattr(chat_info, "permissions", None)
+    if perms is not None and getattr(perms, "can_send_messages", True) is False:
+        return "send"
+    return None
+
+
+def permission_alert_text(cid, reason):
+    info = channels_registry().get(str(cid), {})
+    title = info.get("title") or chat_label(cid)
+    if reason == "post":
+        fix = "افتح: إعدادات القناة ← المشرفون ← البوت ← تفعيل «نشر الرسائل»."
+        why = "البوت مشرف في القناة لكنه لا يملك صلاحية «نشر الرسائل»."
+    else:
+        fix = "أعطِ البوت صلاحية الإرسال (اجعله مشرفاً أو اسمح للأعضاء بالإرسال)."
+        why = "البوت لا يملك صلاحية إرسال الرسائل في هذه المحادثة."
+    return (f"⚠️ لا أستطيع الإرسال في «{title}» ({cid}).\n{why}\nما يلزم: {fix}\n"
+            "لن أكرر هذا التنبيه حتى تتغير الحالة.")
+
+
+async def notify_target_for_chat(bot, cid):
+    """أول مالك/مشرف يمكن مراسلته على الخاص (بدأ البوت عنده)."""
+    info = channels_registry().get(str(cid)) or {}
+    creator = info.get("creator_id")
+    if creator and has_private_chat(creator):
+        return int(creator)
+    try:
+        admins = await bot.get_chat_administrators(chat_id=cid)
+    except TelegramError as exc:
+        logger.warning("تعذر قراءة مشرفي %s للتنبيه: %s", cid, sanitize(exc))
+        return None
+    for member in admins or []:
+        if getattr(member, "is_anonymous", False):
+            continue
+        user = getattr(member, "user", None)
+        if user is not None and not getattr(user, "is_bot", False) and has_private_chat(user.id):
+            return user.id
+    return None
+
+
+async def check_permission_and_alert(bot, cid):
+    """بعد أخطاء متتالية: يتحقق فعلياً من الصلاحيات، وينبّه المالك مرة واحدة لكل حالة."""
+    try:
+        member = await bot.get_chat_member(chat_id=cid, user_id=bot.id)
+    except TelegramError as exc:
+        logger.warning("تعذر فحص صلاحيات البوت في %s: %s", cid, sanitize(exc))
+        return None
+    chat_info = None
+    if getattr(member, "status", None) not in (ChatMember.ADMINISTRATOR, ChatMember.OWNER,
+                                               ChatMember.RESTRICTED):
+        try:
+            chat_info = await bot.get_chat(chat_id=cid)
+        except TelegramError:
+            chat_info = None
+    reason = permission_problem(member, chat_info)
+    if not reason:
+        return None
+    alerts = _load_json_dict(PERM_ALERTS_FILE)
+    if alerts.get(str(cid)) == reason:
+        return reason                     # سبق التنبيه لنفس الحالة
+    target = await notify_target_for_chat(bot, cid)
+    if target is None:
+        return reason
+    try:
+        await bot.send_message(chat_id=target, text=permission_alert_text(cid, reason))
+    except TelegramError as exc:
+        logger.warning("تعذر إرسال تنبيه الصلاحيات إلى %s: %s", target, sanitize(exc))
+        return reason
+    alerts[str(cid)] = reason
+    _save_json_dict(PERM_ALERTS_FILE, alerts)
+    logger.info("أُرسل تنبيه صلاحيات لـ%s عن %s (%s)", target, cid, reason)
+    return reason
+
+
+def note_send_ok(cid):
+    """نجاح الإرسال: تصفير عدّاد الأخطاء ومسح تنبيه الصلاحيات السابق."""
+    _fail_streak.pop(cid, None)
+    alerts = _load_json_dict(PERM_ALERTS_FILE)
+    if str(cid) in alerts:
+        alerts.pop(str(cid), None)
+        try:
+            _save_json_dict(PERM_ALERTS_FILE, alerts)
+        except Exception:
+            pass
+
+
+async def note_send_failure(bot, cid):
+    """فشل إرسال: بعد 5 أخطاء متتالية يفحص السبب فعلياً وينبّه إن كان نقص صلاحية."""
+    n = _fail_streak.get(cid, 0) + 1
+    _fail_streak[cid] = n
+    if n >= FAIL_STREAK_LIMIT:
+        await check_permission_and_alert(bot, cid)
+
+
 async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """إن كان المستخدم في انتظار كتابة وقت: يتحقق منه ويحفظه. يعيد True إن تعامل مع الرسالة."""
     chat = update.effective_chat
@@ -3468,6 +3828,7 @@ def register_handlers(application):
     application.add_handler(CommandHandler("masaa", cmd_masaa))
     application.add_handler(CommandHandler("siyam", cmd_siyam))
     application.add_handler(CommandHandler("owner", cmd_owner, filters=filters.ChatType.PRIVATE))
+    application.add_handler(CommandHandler("qana", cmd_channels, filters=filters.ChatType.PRIVATE))
 
     # كل أزرار القوائم (الوضعان، اختيار ذكر محدد، وقت النوم، الإيقاف المؤقت)
     application.add_handler(CallbackQueryHandler(on_button))
@@ -3477,6 +3838,9 @@ def register_handlers(application):
 
     # تغيّر حالة البوت نفسه: الإضافة/الطرده/الحظر — يغطي أيضاً حظر البوت في الخاص
     application.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+
+    # إضافة البوت إلى قناة: تسجيلها ومراسلة مالكها (مجموعة معالجات منفصلة، لا تمسّ معالج المجموعات)
+    application.add_handler(ChatMemberHandler(on_channel_added, ChatMemberHandler.MY_CHAT_MEMBER), group=1)
 
     # صور وتسجيلات وملفات المالك (غير المالك يمرّ إلى المعالج العادي)
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VOICE | filters.AUDIO | filters.VIDEO | filters.ANIMATION | filters.VIDEO_NOTE | filters.Sticker.ALL), on_owner_media))
