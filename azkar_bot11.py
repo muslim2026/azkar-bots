@@ -2864,6 +2864,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("perm:"):  # أزرار تنبيه الصلاحيات: من الخاص، وللمرسَل إليه وحده
         await perm_button(update, context, data)
         return
+    if data.startswith("chm:"):   # زر إيقاف رسالة تعريف القناة
+        await channel_intro_mute(update, context, data)
+        return
     if data.startswith("ow:"):   # أزرار المالك: خاص + معرّفه فقط، وغيره يُتجاهل بصمت
         if is_owner(update):
             await query.answer()
@@ -3397,19 +3400,25 @@ def channel_owner_dm(title):
         f"📢 أضفتُ قناتك «{title}» إلى بوت الأذكار.\n"
         "يمكنك ضبط تذكيرات القناة من هنا، في محادثتك الخاصة معي: اضغط زر «📢 إعدادات القنوات» أو أرسل /qana.\n"
         "إعدادات القناة منفصلة تماماً عن تذكيراتك الخاصة.\n"
-        "(لن أكرر هذه الرسالة.)"
+        "(قد تتكرر هذه الرسالة مرة كل يوم حتى توقفها بالزر أدناه.)"
     )
 
 
-def channel_dm_markup():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("📢 إعدادات القنوات", callback_data="ch:list")]])
+def channel_dm_markup(cid):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📢 إعدادات القنوات", callback_data="ch:list"),
+        InlineKeyboardButton("🔕 إيقاف هذه الرسالة", callback_data=f"chm:{cid}"),
+    ]])
 
 
 async def announce_channel(bot, cid, info=None):
-    """يرسل رسالة التعريف لمالك القناة مرة واحدة فقط، ويحفظ announced=true في channels.json."""
+    """رسالة تعريف مالك القناة: أول مرة، ثم مرة كل 24 ساعة حتى يوقفها بالزر.
+    يحفظ announced وannounced_ts وannounced_muted في channels.json."""
     reg = channels_registry()
     entry = dict(info if info is not None else (reg.get(str(cid)) or {}))
-    if entry.get("announced") is True:
+    if entry.get("announced_muted") is True:
+        return False
+    if entry.get("announced") is True and time.time() - int(entry.get("announced_ts") or 0) < INTRO_REPEAT_SECONDS:
         return False
     creator = entry.get("creator_id")
     if not creator or not has_private_chat(creator):
@@ -3417,12 +3426,13 @@ async def announce_channel(bot, cid, info=None):
     title = entry.get("title") or chat_label(cid)
     try:
         await bot.send_message(chat_id=int(creator), text=channel_owner_dm(title),
-                               reply_markup=channel_dm_markup())
+                               reply_markup=channel_dm_markup(cid))
     except TelegramError as exc:
         logger.warning("تعذر إرسال رسالة تعريف القناة %s إلى %s: %s", cid, creator, sanitize(exc))
         return False
     entry["announced"] = True
     entry["announced_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    entry["announced_ts"] = int(time.time())
     reg[str(cid)] = entry
     save_channels(reg)
     logger.info("أُرسلت رسالة تعريف القناة %s إلى مالكها %s", cid, creator)
@@ -3430,13 +3440,54 @@ async def announce_channel(bot, cid, info=None):
 
 
 async def announce_pending_channels(bot):
-    """عند التشغيل: تعريف القنوات المسجّلة التي لم يُبلَّغ مالكها بعد (announced غير محفوظ)."""
+    """تعريف مالكي القنوات: كل قناة لم تُعرَّف بعد، أو مرّت 24 ساعة على آخر تعريف، وما لم تُوقف."""
     reg = channels_registry()
     for cid in list(reg.keys()):
         entry = reg.get(cid) or {}
-        if entry.get("announced") is True:
-            continue
         await announce_channel(bot, int(cid), entry)
+
+
+async def announce_channels_job(context: ContextTypes.DEFAULT_TYPE):
+    """مهمة دورية (كل ساعة): تُرسل تعريف القنوات المستحقة فقط (مرة كل 24 ساعة)."""
+    try:
+        await announce_pending_channels(context.bot)
+    except Exception as exc:
+        logger.warning("تعذر تعريف القنوات: %s", exc)
+
+
+async def channel_intro_mute(update: Update, context: ContextTypes.DEFAULT_TYPE, data):
+    """زر «🔕 إيقاف هذه الرسالة» في رسالة تعريف القناة: يوقف التكرار نهائياً لتلك القناة."""
+    query = update.callback_query
+    user, chat = update.effective_user, update.effective_chat
+    if query is None or user is None or chat is None or chat.type != "private":
+        await query.answer()
+        return
+    parts = (data or "").split(":")
+    cid = None
+    if len(parts) > 1:
+        try:
+            cid = int(parts[1])
+        except ValueError:
+            cid = None
+    if cid is None:
+        await query.answer()
+        return
+    reg = channels_registry()
+    entry = dict(reg.get(str(cid)) or {})
+    try:
+        mine = int(entry.get("creator_id") or 0) == int(user.id)
+    except (TypeError, ValueError):
+        mine = False
+    if not mine:
+        await query.answer("هذه القناة ليست لك.", show_alert=True)
+        return
+    entry["announced_muted"] = True
+    entry["announced"] = True
+    entry["announced_ts"] = int(time.time())
+    reg[str(cid)] = entry
+    save_channels(reg)
+    await query.answer()
+    await context.bot.send_message(chat.id, "🔕 تم. لن أرسل رسالة التعريف لهذه القناة بعد الآن.")
 
 
 async def register_channel(bot, chat):
@@ -3610,6 +3661,7 @@ def permission_problem(member, chat_info=None):
 
 
 ALERT_REPEAT_SECONDS = 5 * 3600     # لا يتكرر تنبيه الصلاحيات أكثر من مرة كل 5 ساعات
+INTRO_REPEAT_SECONDS = 24 * 3600    # رسالة تعريف القناة تتكرر مرة كل 24 ساعة حتى تُوقف
 
 
 def last_adder_for(cid):
@@ -3990,8 +4042,11 @@ async def post_init(application: Application):
     if bad:
         logger.warning("قاعدة المناطق الزمنية غير متاحة: %d محادثة بمنطقة مسماة لن تُجدول أذكارها الصباحية/المسائية، وتذكيراتها مع وقت النوم المفعّل ستُوقَف حتى يُثبَّت tzdata (pip install tzdata).", len(bad))
     logger.info("تم تسجيل الأوامر — ستظهر عند كتابة / في مربع الكتابة")
-    try:   # تعريف مالكي القنوات المسجّلة مسبقاً (مرة واحدة فقط لكل قناة)
+    try:   # تعريف مالكي القنوات المسجّلة مسبقاً، ثم مرة كل 24 ساعة حتى يُوقف
         await announce_pending_channels(application.bot)
+        if application.job_queue is not None:
+            application.job_queue.run_repeating(announce_channels_job, interval=3600, first=3600,
+                                                name="channel_intro")
     except Exception as exc:
         logger.warning("تعذر تعريف القنوات المسجّلة: %s", exc)
 
