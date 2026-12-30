@@ -4011,6 +4011,60 @@ async def on_channel_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await register_channel(context.bot, chat)
 
 
+def channel_mode_text(cid):
+    """نوع تذكير القناة: جمعة / ذكر محدد / عادي."""
+    mode = store.get_mode(cid)
+    if mode == MODE_JUM3A:
+        return "وضع الجمعة"
+    if mode == MODE_IKHTIYAR:
+        index = store.chats.get(store.key(cid), {}).get("chosen")
+        if isinstance(index, int) and 0 <= index < len(ADHKAR):
+            return f"ذكر محدد: «{short(ADHKAR[index])}» كل {interval_phrase(store.get_interval(cid))}"
+        return "ذكر محدد"
+    return "الوضع العادي"
+
+
+def sleep_state_text(cid):
+    """حالة وقت النوم في قناة: «مفعّل من 11 ليلاً إلى 6 صباحاً» أو «متوقف»."""
+    if store.get_sleep_tz(cid) is None:
+        return "متوقف"
+    return "مفعّل " + sleep_window_text(cid)
+
+
+def channel_adhkar_markup(cid):
+    """قائمة الأذكار لاختيار ذكر محدد في قناة (مع رجوع إلى شاشة القناة)."""
+    rows = [[InlineKeyboardButton(short(dhikr), callback_data=f"ch:ika:{cid}:{i}")]
+            for i, dhikr in enumerate(ADHKAR)]
+    rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def channel_interval_markup(cid, index):
+    """مدد التكرار للذكر المختار في قناة (مع رجوع إلى شاشة القناة)."""
+    rows = [[InlineKeyboardButton(interval_phrase(m), callback_data=f"ch:iki:{cid}:{index}:{m}")]
+            for m in INTERVAL_CHOICES]
+    rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def channel_sleep_panel(cid):
+    """شاشة وقت النوم لقناة: نص ولوحة."""
+    on = store.get_sleep_tz(cid) is not None
+    if on:
+        text = (f"😴 وقت النوم في هذه القناة: مفعّل {sleep_window_text(cid)} "
+                f"({store.get_sleep_label(cid)}).\nسيتوقف التذكير خلال هذه الساعات ثم يستأنف وحده.")
+        first = [InlineKeyboardButton("تعطيل ❌", callback_data=f"ch:slx:{cid}")]
+    else:
+        text = ("😴 وقت النوم في هذه القناة: متوقف.\n"
+                "عند تفعيله يتوقف التذكير ليلاً ثم يستأنف وحده، ويمكنك اختيار إحدى الساعات الجاهزة.")
+        first = [InlineKeyboardButton("تفعيل ✅", callback_data=f"ch:slp:{cid}")]
+    rows = [first,
+            [InlineKeyboardButton("من 11 ليلاً إلى 6 صباحاً", callback_data=f"ch:slw:{cid}:23:6")],
+            [InlineKeyboardButton("من 12 ليلاً إلى 5 صباحاً", callback_data=f"ch:slw:{cid}:0:5")],
+            [InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")]]
+    return text, InlineKeyboardMarkup(rows)
+
+
 def fast_state_text(cid):
     """حالة تذكير الصيام في قناة: «مفعّل HH:MM» أو «متوقف»."""
     times = []
@@ -4031,17 +4085,20 @@ def channel_panel(cid):
     text = (
         f"⚙️ إعدادات القناة: {title}\n"
         f"• المدة: كل {store.get_interval(cid)} دقيقة\n"
-        f"• النوع: {'وضع الجمعة' if store.get_mode(cid) == MODE_JUM3A else 'الوضع العادي'}\n"
+        f"• النوع: {channel_mode_text(cid)}\n"
         f"• التذكير: {'موقوف مؤقتاً' if paused else 'يعمل'}\n"
         f"• الصباح: {'مفعّل ' + ds['time'] if ds['on'] else 'متوقف'}\n"
         f"• المساء: {'مفعّل ' + dm['time'] if dm['on'] else 'متوقف'}\n"
-        f"• الصيام: {fast_state_text(cid)}"
+        f"• الصيام: {fast_state_text(cid)}\n"
+        f"• وقت النوم: {sleep_state_text(cid)}"
     )
     rows = [
         [InlineKeyboardButton("▶️ استئناف التذكير" if paused else "⏸️ إيقاف مؤقت", callback_data=f"ch:pz:{cid}")],
         [InlineKeyboardButton(f"{m} دقيقة", callback_data=f"ch:in:{cid}:{m}") for m in INTERVAL_CHOICES],
         [InlineKeyboardButton("وضع الجمعة", callback_data=f"ch:md:{cid}:j"),
          InlineKeyboardButton("الوضع العادي", callback_data=f"ch:md:{cid}:n")],
+        [InlineKeyboardButton("اختيار ذكر محدد", callback_data=f"ch:ik:{cid}"),
+         InlineKeyboardButton("وقت النوم", callback_data=f"ch:sl:{cid}")],
         [InlineKeyboardButton("إيقاف الصباح" if ds["on"] else "تشغيل الصباح", callback_data=f"ch:ds:{cid}"),
          InlineKeyboardButton("إيقاف المساء" if dm["on"] else "تشغيل المساء", callback_data=f"ch:dm:{cid}")],
         [InlineKeyboardButton("🕒 وقت الصباح", callback_data=f"ch:ts:{cid}"),
@@ -4108,6 +4165,51 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
     if action == "op":
         text, markup = channel_panel(cid)
         await bot.send_message(chat.id, text, reply_markup=markup)
+        return
+    if action == "ik":                      # اختيار ذكر محدد للقناة
+        await bot.send_message(chat.id, "📖 اختر الذكر الذي يتكرر وحده في هذه القناة:",
+                               reply_markup=channel_adhkar_markup(cid))
+        return
+    if action == "ika" and len(parts) > 3:
+        try:
+            index = int(parts[3])
+        except ValueError:
+            return
+        if not (0 <= index < len(ADHKAR)):
+            return
+        await bot.send_message(chat.id, f"اخترت: «{short(ADHKAR[index])}»\n\n{CHOOSE_INTERVAL_PROMPT}",
+                               reply_markup=channel_interval_markup(cid, index))
+        return
+    if action == "iki" and len(parts) > 4:
+        try:
+            index, minutes = int(parts[3]), int(parts[4])
+        except ValueError:
+            return
+        if not (0 <= index < len(ADHKAR)) or minutes not in INTERVAL_CHOICES:
+            return
+        store.set_ikhtiyar(cid, index, minutes)
+        schedule_for_chat(context.application, cid, replace=True)
+        text, markup = channel_panel(cid)
+        await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
+        return
+    if action == "sl":                      # وقت النوم للقناة
+        text, markup = channel_sleep_panel(cid)
+        await bot.send_message(chat.id, text, reply_markup=markup)
+        return
+    if action in ("slp", "slx"):
+        store.set_sleep(cid, action == "slp", store.get_sleep_tz(cid) or 3)
+        text, markup = channel_panel(cid)
+        await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
+        return
+    if action == "slw" and len(parts) > 4:
+        try:
+            start_h, end_h = int(parts[3]), int(parts[4])
+        except ValueError:
+            return
+        store.set_sleep_window(cid, (start_h, 0), (end_h, 0))
+        store.set_sleep(cid, True, store.get_sleep_tz(cid) or 3)
+        text, markup = channel_panel(cid)
+        await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
         return
     if action == "pz":
         store.set_paused(cid, not store.is_paused(cid))
