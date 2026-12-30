@@ -2006,8 +2006,8 @@ def groups_for_scan():
 async def refresh_group_admins(bot, force=False, timeout=6.0):
     """يقرأ مشرفي كل مجموعة عبر getChatAdministrators ويحفظ من لهم محادثة خاصة مع البوت.
 
-    يُستثنى البوتات والمشرف المخفي (is_anonymous)، ويُستثنى من ليس له محادثة خاصة في chats_data.json.
-    لا يرسل شيئاً ولا يغيّر أي بيانات على القرص.
+    يُستثنى البوتات والمشرف المخفي (is_anonymous) فقط. ومن ليس له محادثة خاصة يبقى ظاهراً في القائمة
+    بحالة ❌ «لم يبدأ البوت» ولا يُخفى. لا يرسل شيئاً ولا يغيّر أي بيانات على القرص.
     """
     global _group_admins, _group_admins_at
     now = time.time()
@@ -2027,8 +2027,6 @@ async def refresh_group_admins(bot, force=False, timeout=6.0):
             if user is None or getattr(user, "is_bot", False):
                 continue
             if getattr(member, "is_anonymous", False):   # مشرف مخفي: لا يُدرج
-                continue
-            if not has_private_chat(user.id):             # لا محادثة خاصة معه: لا يمكن مراسلته
                 continue
             name = (getattr(user, "full_name", None) or getattr(user, "first_name", "") or "").strip()
             found.append({"id": int(user.id), "name": name,
@@ -2155,6 +2153,96 @@ def supervisor_fail_reason(exc):
     return sanitize(exc)[:60]
 
 
+SUP_MEDIA_LABELS = {"photo": "صورة", "document": "ملف", "voice": "تسجيل صوتي",
+                    "audio": "مقطع صوتي", "video": "فيديو"}
+
+
+def supervisor_media_from_message(message):
+    """المرفق في رسالة المالك: صورة أو ملف أو تسجيل أو فيديو، أو None."""
+    if getattr(message, "photo", None):
+        best = message.photo[-1]
+        return {"kind": "photo", "file_id": best.file_id, "name": ""}
+    if getattr(message, "document", None):
+        doc = message.document
+        return {"kind": "document", "file_id": doc.file_id, "name": doc.file_name or ""}
+    if getattr(message, "voice", None):
+        return {"kind": "voice", "file_id": message.voice.file_id, "name": ""}
+    if getattr(message, "audio", None):
+        return {"kind": "audio", "file_id": message.audio.file_id,
+                "name": getattr(message.audio, "title", "") or ""}
+    if getattr(message, "video", None):
+        return {"kind": "video", "file_id": message.video.file_id, "name": ""}
+    return None
+
+
+def supervisor_target_label(target):
+    """وصف المستلم كما يظهر في المعاينة."""
+    if str(target) == "all":
+        return f"الجميع ({len(supervisors_list())} شخصاً)"
+    item = next((x for x in supervisors_list() if str(x["id"]) == str(target)), None)
+    return supervisor_label(item) if item else str(target)
+
+
+async def send_supervisor_preview(bot, chat_id, text, target, media=None):
+    """معاينة رسالة المشرفين مع المرفق إن وُجد، وأزرار الإرفاق والإرسال والإلغاء."""
+    body = f"هذه الرسالة كما ستصل إلى {supervisor_target_label(target)}:\n\n{text}"
+    if media:
+        label = SUP_MEDIA_LABELS.get(media.get("kind"), "مرفق")
+        extra = f" ({media['name']})" if media.get("name") else ""
+        body += f"\n\n📎 معها مرفق: {label}{extra}"
+    else:
+        body += "\n\n(بلا مرفق)"
+    rows = [[InlineKeyboardButton("📎 إرفاق صورة أو ملف أو تسجيل", callback_data="ow:su6")],
+            [InlineKeyboardButton("✅ إرسال", callback_data="ow:su3:ok"),
+             InlineKeyboardButton("إلغاء", callback_data="ow:x")]]
+    await bot.send_message(chat_id, body, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def send_supervisor_message_to(bot, uid, text, media=None):
+    """إرسال رسالة المشرفين إلى محادثة واحدة: الصورة مع تعليقها، والملف/التسجيل برسالة نص منفصلة."""
+    if not media:
+        await bot.send_message(uid, text)
+        return
+    kind, file_id = media.get("kind"), media.get("file_id")
+    if kind == "photo":
+        if len(text) <= 1024:
+            await bot.send_photo(uid, file_id, caption=text)
+        else:
+            await bot.send_photo(uid, file_id)
+            await bot.send_message(uid, text)
+        return
+    await bot.send_message(uid, text)      # النص رسالة منفصلة عن الملف/التسجيل
+    if kind == "document":
+        await bot.send_document(uid, file_id)
+    elif kind == "voice":
+        await bot.send_voice(uid, file_id)
+    elif kind == "audio":
+        await bot.send_audio(uid, file_id)
+    elif kind == "video":
+        await bot.send_video(uid, file_id)
+    else:
+        await bot.send_message(uid, "(مرفق غير مدعوم، أُرسل النص وحده.)")
+
+
+async def take_supervisor_media(update, context):
+    """مرفق يرسله المالك أثناء تدفق مراسلة المشرفين: يُضاف إلى الرسالة المعلّقة وتُعاد المعاينة."""
+    pend = _pending(context)
+    message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    item = pend.get("sup_msg")
+    if not item:
+        pend.pop("await_sup_media", None)
+        await bot.send_message(chat.id, "لا رسالة معلّقة. ابدأ من «📣 مراسلة المشرفين».")
+        return True
+    media = supervisor_media_from_message(message)
+    if media is None:
+        await bot.send_message(chat.id, "هذا النوع غير مدعوم. أرسل صورة أو ملفاً أو تسجيلاً صوتياً، أو اضغط «✅ إرسال» بلا مرفق.")
+        return True
+    pend.pop("await_sup_media", None)
+    _set_pending(context, "sup_msg", text=item.get("text", ""), target=item.get("target"), media=media)
+    await send_supervisor_preview(bot, chat.id, item.get("text", ""), item.get("target"), media)
+    return True
+
+
 async def take_supervisor_id(update, context):
     """معرّف رقمي يكتبه المالك: يتحقق منه ثم يطلب نص الرسالة."""
     pend = _pending(context)
@@ -2191,18 +2279,12 @@ async def take_supervisor_message(update, context):
     if not text or len(text) > 4096:
         await bot.send_message(chat.id, "النص فارغ أو أطول من 4096 حرفاً. لم يُرسل شيء.")
         return True
-    _set_pending(context, "sup_msg", text=text, target=target)
-    if target == "all":
-        who = f"الجميع ({len(supervisors_list())} شخصاً)"
-    else:
-        item = next((x for x in supervisors_list() if str(x["id"]) == str(target)), None)
-        who = supervisor_label(item) if item else str(target)
-    await bot.send_message(chat.id, f"هذه الرسالة كما ستصل إلى {who}:\n\n{text}",
-                           reply_markup=confirm_keyboard("ow:su3:ok", "✅ إرسال"))
+    _set_pending(context, "sup_msg", text=text, target=target, media=None)
+    await send_supervisor_preview(bot, chat.id, text, target)
     return True
 
 
-async def run_supervisor_send(bot, text, target):
+async def run_supervisor_send(bot, text, target, media=None):
     """إرسال رسالة المالك إلى مشرف واحد أو إلى الجميع، ثم تقرير بالنتيجة."""
     items = supervisors_list()
     if str(target) == "all":
@@ -2214,7 +2296,7 @@ async def run_supervisor_send(bot, text, target):
     ok, failed = 0, []
     for item in targets:
         try:
-            await bot.send_message(int(item["id"]), text)
+            await send_supervisor_message_to(bot, int(item["id"]), text, media)
             ok += 1
         except TelegramError as exc:
             failed.append(f"{supervisor_label(item)}: {supervisor_fail_reason(exc)}")
@@ -2553,6 +2635,9 @@ async def on_owner_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await owner_reply_to_user(update, context):
         return
     message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    if "await_sup_media" in _pending(context):
+        await take_supervisor_media(update, context)
+        return
     if "await_broadcast" in _pending(context):
         await take_broadcast_message(update, context)
         return
@@ -2602,6 +2687,9 @@ async def on_owner_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await owner_reply_to_user(update, context):
         return
     message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    if "await_sup_media" in _pending(context):
+        await take_supervisor_media(update, context)
+        return
     if "await_broadcast" in _pending(context):
         await take_broadcast_message(update, context)
         return
@@ -2711,7 +2799,7 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
         await say("لوحة المالك:", owner_panel_keyboard())
     elif act == "x":
         pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None); pend.pop("await_broadcast", None); pend.pop("broadcast", None)
-        pend.pop("await_sup_text", None); pend.pop("sup_msg", None); pend.pop("await_sup_id", None)
+        pend.pop("await_sup_text", None); pend.pop("sup_msg", None); pend.pop("await_sup_id", None); pend.pop("await_sup_media", None)
         await say("أُلغي. لم يتغير شيء.")
     elif act == "bc":
         _set_pending(context, "await_broadcast")
@@ -2744,6 +2832,14 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
             logger.exception("تعذر تحديث مشرفي المجموعات")
         text, markup = supervisors_page_text(page)
         await say(text, markup)
+    elif act == "su6":
+        item = pend.get("sup_msg")
+        if not item:
+            await say("لا رسالة معلّقة. ابدأ من «📣 مراسلة المشرفين».")
+            return
+        _set_pending(context, "await_sup_media")
+        await say("أرسل الآن الصورة أو الملف أو التسجيل الصوتي الذي تريد إرفاقه. النص يبقى كما كتبته، وسأعيد المعاينة مع المرفق.",
+                  InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
     elif act == "su5":
         try:
             await refresh_group_admins(bot, force=True)
@@ -2777,7 +2873,7 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
         if not item:
             await say("لا رسالة معلّقة. ابدأ من «📣 مراسلة المشرفين».")
             return
-        context.application.create_task(run_supervisor_send(context.bot, item.get("text", ""), item.get("target")))
+        context.application.create_task(run_supervisor_send(context.bot, item.get("text", ""), item.get("target"), item.get("media")))
         await say("بدأ الإرسال. سأخبرك بالنتيجة عند الانتهاء.")
     elif act == "ms":
         try:
