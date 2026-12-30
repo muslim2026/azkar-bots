@@ -1084,8 +1084,13 @@ async def is_chat_admin(update, context):
     chat = update.effective_chat
     if chat is None:
         return False
-    if chat.type in ("private", "channel"):
+    if chat.type == "private":
         return True
+    if chat.type == "channel":   # القناة: صاحبها أو مشرف فيها فقط (كانت True للجميع)
+        user = update.effective_user
+        if user is None:
+            return False
+        return await can_manage_channel(context.bot, chat.id, user.id)
     message = update.effective_message
     if update.callback_query is None and message is not None:
         sender_chat = getattr(message, "sender_chat", None)
@@ -3797,6 +3802,69 @@ def has_private_chat(user_id):
     return bool(entry) and entry.get("type") == "private"
 
 
+CHAN_ADMIN_CACHE_SECONDS = 120   # تخزين مؤقت قصير لصلاحية مشرف القناة: لا نداء في كل ضغطة
+_chan_admin_cache = {}           # (chat_id, user_id) -> (bool, time.monotonic())
+
+
+def channel_creator_id(cid):
+    """معرّف مالك القناة من channels.json، أو 0."""
+    info = channels_registry().get(str(cid)) or {}
+    try:
+        return int(info.get("creator_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def is_channel_admin_live(bot, cid, user_id, force=False):
+    """هل هذا المستخدم مشرف في القناة فعلاً؟ نداء حيّ إلى تيليجرام مع تخزين مؤقت قصير."""
+    try:
+        key = (int(cid), int(user_id))
+    except (TypeError, ValueError):
+        return False
+    now = time.monotonic()
+    hit = _chan_admin_cache.get(key)
+    if hit and not force and now - hit[1] < CHAN_ADMIN_CACHE_SECONDS:
+        return hit[0]
+    ok = False
+    try:
+        admins = await bot.get_chat_administrators(chat_id=key[0])
+        for member in admins or []:
+            user = getattr(member, "user", None)
+            if user is not None and int(getattr(user, "id", 0) or 0) == key[1]:
+                ok = True
+                break
+    except TelegramError as exc:
+        logger.warning("تعذّر قراءة مشرفي القناة %s: %s", cid, sanitize(exc))
+        return hit[0] if hit else False   # تعذّر التحقق: نُبقي آخر نتيجة معروفة
+    _chan_admin_cache[key] = (ok, now)
+    return ok
+
+
+async def can_manage_channel(bot, cid, user_id):
+    """صاحب القناة (من السجل، بلا نداء) أو مشرف فيها (بنداء حيّ مخزّن مؤقتاً)."""
+    try:
+        uid = int(user_id or 0)
+    except (TypeError, ValueError):
+        return False
+    owner = channel_creator_id(cid)
+    if owner and owner == uid:
+        return True
+    return await is_channel_admin_live(bot, cid, uid)
+
+
+async def channels_for_user_live(bot, user_id):
+    """قنوات هذا المستخدم التي يملكها أو هو مشرف فيها."""
+    out = []
+    for cid, info in channels_registry().items():
+        try:
+            cid_int = int(cid)
+        except (TypeError, ValueError):
+            continue
+        if await can_manage_channel(bot, cid_int, user_id):
+            out.append((cid_int, info))
+    return sorted(out, key=lambda x: x[1].get("added_at") or "")
+
+
 async def find_chat_creator(bot, chat_id):
     """مالك القناة (creator) عبر getChatAdministrators، أو None."""
     try:
@@ -3943,6 +4011,16 @@ async def on_channel_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await register_channel(context.bot, chat)
 
 
+def fast_state_text(cid):
+    """حالة تذكير الصيام في قناة: «مفعّل HH:MM» أو «متوقف»."""
+    times = []
+    for kind in FAST_KINDS:
+        cfg = store.get_fast(cid, kind)
+        if cfg["on"] and cfg["time"]:
+            times.append(cfg["time"])
+    return ("مفعّل " + "، ".join(sorted(set(times)))) if times else "متوقف"
+
+
 def channel_panel(cid):
     """نص ولوحة إعدادات قناة واحدة (من الخاص)."""
     info = channels_registry().get(str(cid), {})
@@ -3956,7 +4034,8 @@ def channel_panel(cid):
         f"• النوع: {'وضع الجمعة' if store.get_mode(cid) == MODE_JUM3A else 'الوضع العادي'}\n"
         f"• التذكير: {'موقوف مؤقتاً' if paused else 'يعمل'}\n"
         f"• الصباح: {'مفعّل ' + ds['time'] if ds['on'] else 'متوقف'}\n"
-        f"• المساء: {'مفعّل ' + dm['time'] if dm['on'] else 'متوقف'}"
+        f"• المساء: {'مفعّل ' + dm['time'] if dm['on'] else 'متوقف'}\n"
+        f"• الصيام: {fast_state_text(cid)}"
     )
     rows = [
         [InlineKeyboardButton("▶️ استئناف التذكير" if paused else "⏸️ إيقاف مؤقت", callback_data=f"ch:pz:{cid}")],
@@ -3967,17 +4046,21 @@ def channel_panel(cid):
          InlineKeyboardButton("إيقاف المساء" if dm["on"] else "تشغيل المساء", callback_data=f"ch:dm:{cid}")],
         [InlineKeyboardButton("🕒 وقت الصباح", callback_data=f"ch:ts:{cid}"),
          InlineKeyboardButton("🕒 وقت المساء", callback_data=f"ch:tm:{cid}")],
+        [InlineKeyboardButton("🌙 تذكير الصيام", callback_data=f"ch:fs:{cid}")],
         [InlineKeyboardButton("↩️ رجوع إلى القنوات", callback_data="ch:list")],
     ]
     return text, InlineKeyboardMarkup(rows)
 
 
-def channels_list_markup(user_id):
-    entries = channels_for_user(user_id)
+def channels_list_markup_from(entries):
     if not entries:
         return None
     return InlineKeyboardMarkup([[InlineKeyboardButton(info.get("title") or str(cid), callback_data=f"ch:op:{cid}")]
                                  for cid, info in entries])
+
+
+def channels_list_markup(user_id):
+    return channels_list_markup_from(channels_for_user(user_id))
 
 
 async def cmd_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3985,7 +4068,7 @@ async def cmd_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user, chat = update.effective_user, update.effective_chat
     if user is None or chat is None or chat.type != "private":
         return
-    markup = channels_list_markup(user.id)
+    markup = channels_list_markup_from(await channels_for_user_live(context.bot, user.id))
     if markup is None:
         await context.bot.send_message(
             chat.id, "لا توجد قنوات مسجّلة باسمك بعد. أضفني مشرفاً إلى قناتك ثم اكتب /qana.")
@@ -4004,7 +4087,7 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
     parts = (data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     if action == "list":
-        markup = channels_list_markup(user.id)
+        markup = channels_list_markup_from(await channels_for_user_live(bot, user.id))
         await query.answer()
         if markup is None:
             await bot.send_message(chat.id, "لا توجد قنوات مسجّلة باسمك بعد.")
@@ -4021,11 +4104,7 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         await query.answer()
         return
     info = channels_registry().get(str(cid)) or {}
-    try:
-        mine = int(info.get("creator_id") or 0) == int(user.id)
-    except (TypeError, ValueError):
-        mine = False
-    if not mine:
+    if not await can_manage_channel(bot, cid, user.id):   # صاحب القناة أو مشرف فيها فقط
         await query.answer("هذه القناة ليست لك.", show_alert=True)
         return
     await query.answer()
@@ -4039,6 +4118,12 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
     elif action == "in" and len(parts) > 3 and parts[3].isdigit():
         store.set_interval(cid, int(parts[3]))
         schedule_for_chat(context.application, cid, replace=True)
+    elif action == "fs":
+        turn_on = not store.get_fast(cid, "f")["on"]
+        for kind in FAST_KINDS:
+            cur = store.get_fast(cid, kind)
+            store.set_fast(cid, kind, on=turn_on, time_str=cur["time"] or DEFAULT_FAST_TIME)
+        schedule_fast(context.application, cid)
     elif action == "md" and len(parts) > 3:
         store.set_mode(cid, MODE_JUM3A if parts[3] == "j" else MODE_NORMAL)
         schedule_for_chat(context.application, cid, replace=True)
