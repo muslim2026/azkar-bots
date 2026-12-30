@@ -1974,32 +1974,56 @@ SUP_PAGE = 8
 
 def supervisor_label(item):
     """نص قصير: الاسم @اسم المستخدم (المعرّف) — عنوان المحادثة."""
-    name = (item.get("name") or "").strip() or "بلا اسم"
+    name = (item.get("name") or "").strip()
     if item.get("username"):
-        name += f" @{item['username']}"
-    label = f"{name} ({item['id']})"
+        name = (name + f" @{item['username']}").strip()
+    label = f"{name} ({item['id']})" if name else f"المعرّف {item['id']}"
     if item.get("chat_title"):
         label += f" — {item['chat_title']}"
     return label
+
+
+def supervisor_status(item):
+    """حالة النشر في محادثة هذا المشرف: من perm_alerts المحفوظ أو من عدّاد الأخطاء الحالي."""
+    cid = item.get("chat_id")
+    alerts = _load_json_dict(PERM_ALERTS_FILE)
+    entry = _alert_entry(alerts, cid) if cid is not None else {}
+    if entry.get("reason"):
+        why = ("البوت بلا صلاحية «نشر الرسائل»" if entry["reason"] == "post"
+               else "البوت بلا صلاحية الإرسال")
+        status = f"⚠️ لا تعمل — {why}"
+        if entry.get("muted"):
+            status += " (التنبيه موقوف)"
+        return status
+    streak = _fail_streak.get(int(cid)) if cid is not None else 0
+    if streak:
+        return f"⚠️ أخطاء متكررة الآن ({ar_num(streak)} متتالية)"
+    if not has_private_chat(item["id"]):
+        return "❌ لا يمكن مراسلته على الخاص (لم يبدأ البوت)"
+    return "✅ تعمل"
 
 
 def supervisors_list():
     """قائمة موحّدة لمشرفي القنوات والمجموعات ومن أضاف البوت، بلا تكرار بالمعرّف."""
     seen = {}
 
-    def add(uid, name, username, chat_type, chat_title):
+    def add(uid, name, username, chat_type, chat_title, chat_id=None):
         try:
             uid = int(uid or 0)
         except (TypeError, ValueError):
             return
         if not uid or uid in seen:
             return
+        try:
+            chat_id = int(chat_id) if chat_id is not None else None
+        except (TypeError, ValueError):
+            chat_id = None
         seen[uid] = {"id": uid, "name": (name or "").strip(), "username": (username or "").strip(),
-                     "chat_type": chat_type or "", "chat_title": chat_title or ""}
+                     "chat_type": chat_type or "", "chat_title": chat_title or "", "chat_id": chat_id}
 
-    for _cid, info in channels_registry().items():
+    for cid, info in channels_registry().items():
         add(info.get("creator_id"), info.get("creator_name"), info.get("creator_username"),
-            info.get("chat_type") or "channel", info.get("title"))
+            info.get("chat_type") or "channel", info.get("title"), cid)
     try:
         with open(ADDITIONS_FILE, "r", encoding="utf-8") as f:
             entries = json.load(f)
@@ -2009,7 +2033,7 @@ def supervisors_list():
         for entry in entries:
             added = entry.get("added_by") or {}
             add(added.get("id"), added.get("first_name"), added.get("username"),
-                entry.get("chat_type"), entry.get("chat_title"))
+                entry.get("chat_type"), entry.get("chat_title"), entry.get("chat_id"))
     return sorted(seen.values(), key=lambda x: (x["name"], x["id"]))
 
 
@@ -2021,7 +2045,11 @@ def supervisors_page_text(page):
     lines = [f"📣 مشرفو القنوات والمجموعات ومن أضاف البوت — {len(items)} شخصاً (صفحة {page + 1}/{pages}):"]
     for it in chunk:
         kind = {"channel": "قناة", "group": "مجموعة", "supergroup": "مجموعة"}.get(it["chat_type"], it["chat_type"] or "—")
-        lines.append(f"\n• {supervisor_label(it)} [{kind}]")
+        who = (it.get("name") or "").strip() or "بلا اسم"
+        if it.get("username"):
+            who += f" @{it['username']}"
+        lines.append(f"\n• {who} — المعرّف {it['id']}")
+        lines.append(f"   {kind} «{it.get('chat_title') or '—'}» — {supervisor_status(it)}")
     if not items:
         lines = ["لا مشرفين مسجّلين بعد."]
     rows = []
@@ -2038,7 +2066,8 @@ def supervisors_page_text(page):
 
 def supervisors_menu_markup(items_count):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👤 إرسال إلى واحد", callback_data="ow:su1:0")],
+        [InlineKeyboardButton("👤 إرسال إلى واحد من القائمة", callback_data="ow:su1:0")],
+        [InlineKeyboardButton("🔢 إرسال إلى معرّف", callback_data="ow:su4")],
         [InlineKeyboardButton(f"📣 إرسال إلى الجميع ({items_count})", callback_data="ow:sua")],
         [InlineKeyboardButton("رجوع", callback_data="ow:home")],
     ])
@@ -2051,6 +2080,33 @@ def supervisor_fail_reason(exc):
     if "initiate" in low or "chat not found" in low or "user not found" in low or "deactivated" in low:
         return "لم يبدأ البوت أو أوقفه"
     return sanitize(exc)[:60]
+
+
+async def take_supervisor_id(update, context):
+    """معرّف رقمي يكتبه المالك: يتحقق منه ثم يطلب نص الرسالة."""
+    pend = _pending(context)
+    pend.pop("await_sup_id", None)
+    message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    raw = (message.text or "").strip().replace(" ", "")
+    try:
+        uid = int(raw)
+    except (TypeError, ValueError):
+        await bot.send_message(chat.id, "هذا ليس معرّفاً رقمياً صحيحاً. أرسل رقماً فقط، مثل 123456789 أو -1001234567890.")
+        return True
+    try:
+        target_chat = await bot.get_chat(uid)
+    except TelegramError as exc:
+        await bot.send_message(chat.id, f"❌ لا أستطيع الوصول إلى المعرّف {uid}: {sanitize(exc)[:120]}. لم يُرسل شيء.")
+        return True
+    kind = getattr(target_chat, "type", "?")
+    title = getattr(target_chat, "title", None) or getattr(target_chat, "full_name", None) or ""
+    if kind != "private":
+        await bot.send_message(chat.id, f"⚠️ المعرّف {uid} ليس محادثة خاصة (نوعه: {kind}). لن أرسل رسالة خاصة إليه. لم يُرسل شيء.")
+        return True
+    _set_pending(context, "await_sup_text", target=uid)
+    await bot.send_message(chat.id, f"اكتب الرسالة التي تريد إرسالها إلى المعرّف {uid} ({title}). سأعرضها قبل الإرسال.",
+                           reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+    return True
 
 
 async def take_supervisor_message(update, context):
@@ -2080,6 +2136,8 @@ async def run_supervisor_send(bot, text, target):
         targets = items
     else:
         targets = [x for x in items if str(x["id"]) == str(target)]
+        if not targets:      # معرّف كتبه المالك ولم يكن في القائمة
+            targets = [{"id": int(target), "name": "", "username": "", "chat_type": "", "chat_title": ""}]
     ok, failed = 0, []
     for item in targets:
         try:
@@ -2547,6 +2605,8 @@ async def handle_owner_text(update, context):
     pend = _pending(context)
     if "await_broadcast" in pend:
         return await take_broadcast_message(update, context)
+    if "await_sup_id" in pend:
+        return await take_supervisor_id(update, context)
     if "await_sup_text" in pend:
         return await take_supervisor_message(update, context)
     if "await_start_text" not in pend:
@@ -2578,7 +2638,7 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
         await say("لوحة المالك:", owner_panel_keyboard())
     elif act == "x":
         pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None); pend.pop("await_broadcast", None); pend.pop("broadcast", None)
-        pend.pop("await_sup_text", None); pend.pop("sup_msg", None)
+        pend.pop("await_sup_text", None); pend.pop("sup_msg", None); pend.pop("await_sup_id", None)
         await say("أُلغي. لم يتغير شيء.")
     elif act == "bc":
         _set_pending(context, "await_broadcast")
@@ -2614,6 +2674,10 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
             return
         _set_pending(context, "await_sup_text", target=uid)
         await say(f"اكتب الرسالة التي تريد إرسالها إلى {supervisor_label(item)} (نص حتى 4096 حرفاً). سأعرضها قبل الإرسال.",
+                  InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+    elif act == "su4":
+        _set_pending(context, "await_sup_id")
+        await say("أرسل المعرّف الرقمي الذي تريد مراسلته (مستخدم أو محادثة). سأتحقق منه قبل أي إرسال.",
                   InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
     elif act == "sua":
         n = len(supervisors_list())
