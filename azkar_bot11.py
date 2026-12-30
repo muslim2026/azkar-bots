@@ -1968,6 +1968,132 @@ async def run_broadcast(bot, source):
     await notify_owner(bot, report)
 
 
+# ============================== مراسلة المشرفين (لوحة المالك) ==============================
+SUP_PAGE = 8
+
+
+def supervisor_label(item):
+    """نص قصير: الاسم @اسم المستخدم (المعرّف) — عنوان المحادثة."""
+    name = (item.get("name") or "").strip() or "بلا اسم"
+    if item.get("username"):
+        name += f" @{item['username']}"
+    label = f"{name} ({item['id']})"
+    if item.get("chat_title"):
+        label += f" — {item['chat_title']}"
+    return label
+
+
+def supervisors_list():
+    """قائمة موحّدة لمشرفي القنوات والمجموعات ومن أضاف البوت، بلا تكرار بالمعرّف."""
+    seen = {}
+
+    def add(uid, name, username, chat_type, chat_title):
+        try:
+            uid = int(uid or 0)
+        except (TypeError, ValueError):
+            return
+        if not uid or uid in seen:
+            return
+        seen[uid] = {"id": uid, "name": (name or "").strip(), "username": (username or "").strip(),
+                     "chat_type": chat_type or "", "chat_title": chat_title or ""}
+
+    for _cid, info in channels_registry().items():
+        add(info.get("creator_id"), info.get("creator_name"), info.get("creator_username"),
+            info.get("chat_type") or "channel", info.get("title"))
+    try:
+        with open(ADDITIONS_FILE, "r", encoding="utf-8") as f:
+            entries = json.load(f)
+    except Exception:
+        entries = []
+    if isinstance(entries, list):
+        for entry in entries:
+            added = entry.get("added_by") or {}
+            add(added.get("id"), added.get("first_name"), added.get("username"),
+                entry.get("chat_type"), entry.get("chat_title"))
+    return sorted(seen.values(), key=lambda x: (x["name"], x["id"]))
+
+
+def supervisors_page_text(page):
+    items = supervisors_list()
+    pages = max(1, (len(items) + SUP_PAGE - 1) // SUP_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = items[page * SUP_PAGE:(page + 1) * SUP_PAGE]
+    lines = [f"📣 مشرفو القنوات والمجموعات ومن أضاف البوت — {len(items)} شخصاً (صفحة {page + 1}/{pages}):"]
+    for it in chunk:
+        kind = {"channel": "قناة", "group": "مجموعة", "supergroup": "مجموعة"}.get(it["chat_type"], it["chat_type"] or "—")
+        lines.append(f"\n• {supervisor_label(it)} [{kind}]")
+    if not items:
+        lines = ["لا مشرفين مسجّلين بعد."]
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"ow:su1:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"ow:su1:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("رجوع", callback_data="ow:sup")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+
+def supervisors_menu_markup(items_count):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👤 إرسال إلى واحد", callback_data="ow:su1:0")],
+        [InlineKeyboardButton(f"📣 إرسال إلى الجميع ({items_count})", callback_data="ow:sua")],
+        [InlineKeyboardButton("رجوع", callback_data="ow:home")],
+    ])
+
+
+def supervisor_fail_reason(exc):
+    low = str(exc).lower()
+    if "blocked" in low:
+        return "حظر البوت"
+    if "initiate" in low or "chat not found" in low or "user not found" in low or "deactivated" in low:
+        return "لم يبدأ البوت أو أوقفه"
+    return sanitize(exc)[:60]
+
+
+async def take_supervisor_message(update, context):
+    """نص المالك بعد اختيار المستلم: يُعرض للمعاينة قبل الإرسال."""
+    pend = _pending(context)
+    target = pend.pop("await_sup_text", {}).get("target")
+    message, bot, chat = update.effective_message, context.bot, update.effective_chat
+    text = (message.text or "").strip()
+    if not text or len(text) > 4096:
+        await bot.send_message(chat.id, "النص فارغ أو أطول من 4096 حرفاً. لم يُرسل شيء.")
+        return True
+    _set_pending(context, "sup_msg", text=text, target=target)
+    if target == "all":
+        who = f"الجميع ({len(supervisors_list())} شخصاً)"
+    else:
+        item = next((x for x in supervisors_list() if str(x["id"]) == str(target)), None)
+        who = supervisor_label(item) if item else str(target)
+    await bot.send_message(chat.id, f"هذه الرسالة كما ستصل إلى {who}:\n\n{text}",
+                           reply_markup=confirm_keyboard("ow:su3:ok", "✅ إرسال"))
+    return True
+
+
+async def run_supervisor_send(bot, text, target):
+    """إرسال رسالة المالك إلى مشرف واحد أو إلى الجميع، ثم تقرير بالنتيجة."""
+    items = supervisors_list()
+    if str(target) == "all":
+        targets = items
+    else:
+        targets = [x for x in items if str(x["id"]) == str(target)]
+    ok, failed = 0, []
+    for item in targets:
+        try:
+            await bot.send_message(int(item["id"]), text)
+            ok += 1
+        except TelegramError as exc:
+            failed.append(f"{supervisor_label(item)}: {supervisor_fail_reason(exc)}")
+        await asyncio.sleep(0.2)
+    report = f"📣 انتهى الإرسال: وصلت إلى {ok} من {len(targets)}."
+    if failed:
+        report += f"\nتعذّر الإرسال إلى {len(failed)}:\n" + "\n".join(failed[:15])
+    await notify_owner(bot, report)
+
+
 def inbox_page_text(page):
     total = len(inbox.messages)
     if not total:
@@ -2228,6 +2354,7 @@ def owner_panel_keyboard():
         [InlineKeyboardButton("💾 نسخة احتياطية الآن", callback_data="ow:bk"), InlineKeyboardButton("♻️ استعادة نسخة", callback_data="ow:rs")],
         [InlineKeyboardButton("🖼️ الصورة والتسجيلات", callback_data="ow:md"), InlineKeyboardButton("📝 الرسالة والمحتوى", callback_data="ow:ct")],
         [InlineKeyboardButton("📩 رسائل المستخدمين", callback_data="ow:ms:0"), InlineKeyboardButton("📢 رسالة للجميع", callback_data="ow:bc")],
+        [InlineKeyboardButton("📣 مراسلة المشرفين", callback_data="ow:sup")],
     ])
 
 
@@ -2420,6 +2547,8 @@ async def handle_owner_text(update, context):
     pend = _pending(context)
     if "await_broadcast" in pend:
         return await take_broadcast_message(update, context)
+    if "await_sup_text" in pend:
+        return await take_supervisor_message(update, context)
     if "await_start_text" not in pend:
         return False
     message, bot, chat = update.effective_message, context.bot, update.effective_chat
@@ -2449,6 +2578,7 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
         await say("لوحة المالك:", owner_panel_keyboard())
     elif act == "x":
         pend.pop("media", None); pend.pop("content", None); pend.pop("start_text", None); pend.pop("await_start_text", None); pend.pop("await_broadcast", None); pend.pop("broadcast", None)
+        pend.pop("await_sup_text", None); pend.pop("sup_msg", None)
         await say("أُلغي. لم يتغير شيء.")
     elif act == "bc":
         _set_pending(context, "await_broadcast")
@@ -2460,6 +2590,42 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
             await say("لا رسالة معلّقة. ابدأ من «رسالة للجميع».")
             return
         context.application.create_task(run_broadcast(context.bot, item if "mid" in item else item.get("text", "")))
+        await say("بدأ الإرسال. سأخبرك بالنتيجة عند الانتهاء.")
+    elif act == "sup":
+        items = supervisors_list()
+        await say(f"📣 مراسلة المشرفين: {len(items)} شخصاً (مشرفو القنوات والمجموعات ومن أضاف البوت).\n"
+                  "اختر: إرسال إلى واحد بعينه، أو إلى الجميع.",
+                  supervisors_menu_markup(len(items)))
+    elif act == "su1":
+        try:
+            page = int(arg[0]) if arg else 0
+        except ValueError:
+            page = 0
+        text, markup = supervisors_page_text(page)
+        await say(text, markup)
+    elif act == "su2":
+        try:
+            uid = int(arg[0]) if arg else 0
+        except ValueError:
+            uid = 0
+        item = next((x for x in supervisors_list() if x["id"] == uid), None)
+        if not item:
+            await say("لم أجد هذا المشرف في القائمة.")
+            return
+        _set_pending(context, "await_sup_text", target=uid)
+        await say(f"اكتب الرسالة التي تريد إرسالها إلى {supervisor_label(item)} (نص حتى 4096 حرفاً). سأعرضها قبل الإرسال.",
+                  InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+    elif act == "sua":
+        n = len(supervisors_list())
+        _set_pending(context, "await_sup_text", target="all")
+        await say(f"اكتب الرسالة التي تريد إرسالها إلى جميع المشرفين ({n}). سأعرضها قبل الإرسال.",
+                  InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء", callback_data="ow:x")]]))
+    elif act == "su3":
+        item = pend.pop("sup_msg", None)
+        if not item:
+            await say("لا رسالة معلّقة. ابدأ من «📣 مراسلة المشرفين».")
+            return
+        context.application.create_task(run_supervisor_send(context.bot, item.get("text", ""), item.get("target")))
         await say("بدأ الإرسال. سأخبرك بالنتيجة عند الانتهاء.")
     elif act == "ms":
         try:
