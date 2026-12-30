@@ -1970,6 +1970,80 @@ async def run_broadcast(bot, source):
 
 # ============================== مراسلة المشرفين (لوحة المالك) ==============================
 SUP_PAGE = 8
+GROUP_ADMIN_TTL = 30.0          # ثوانٍ: لا نعيد قراءة مشرفي المجموعات عند كل تنقّل بين الصفحات
+_group_admins = {}              # {user_id: {...}} مشرفو المجموعات الذين لهم محادثة خاصة مع البوت
+_group_admins_at = 0.0
+
+
+def additions_entries():
+    """قراءة سجل bot_additions.json (من أضاف البوت) كقائمة، أو [] عند أي خلل."""
+    try:
+        with open(ADDITIONS_FILE, "r", encoding="utf-8") as f:
+            entries = json.load(f)
+        return entries if isinstance(entries, list) else []
+    except Exception:
+        return []
+
+
+def groups_for_scan():
+    """المجموعات المعروفة للبوت: من chats_data.json ومن سجل الإضافات."""
+    out = {}
+    for cid, info in (store.chats or {}).items():
+        if (info or {}).get("type") in ("group", "supergroup"):
+            try:
+                out[int(cid)] = (info or {}).get("title") or ""
+            except (TypeError, ValueError):
+                continue
+    for entry in additions_entries():
+        if entry.get("chat_type") in ("group", "supergroup"):
+            try:
+                out.setdefault(int(entry.get("chat_id")), entry.get("chat_title") or "")
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+async def refresh_group_admins(bot, force=False, timeout=6.0):
+    """يقرأ مشرفي كل مجموعة عبر getChatAdministrators ويحفظ من لهم محادثة خاصة مع البوت.
+
+    يُستثنى البوتات والمشرف المخفي (is_anonymous)، ويُستثنى من ليس له محادثة خاصة في chats_data.json.
+    لا يرسل شيئاً ولا يغيّر أي بيانات على القرص.
+    """
+    global _group_admins, _group_admins_at
+    now = time.time()
+    if not force and _group_admins_at and (now - _group_admins_at) < GROUP_ADMIN_TTL:
+        return _group_admins
+    groups = groups_for_scan()
+
+    async def scan(cid, title):
+        try:
+            members = await asyncio.wait_for(bot.get_chat_administrators(chat_id=cid), timeout=timeout)
+        except Exception as exc:   # noqa: BLE001 - مجموعة ميتة أو بلا صلاحية: تُتجاهل ولا تُفشل اللوحة
+            logger.warning("تعذر قراءة مشرفي %s: %s", cid, sanitize(exc))
+            return []
+        found = []
+        for member in members or []:
+            user = getattr(member, "user", None)
+            if user is None or getattr(user, "is_bot", False):
+                continue
+            if getattr(member, "is_anonymous", False):   # مشرف مخفي: لا يُدرج
+                continue
+            if not has_private_chat(user.id):             # لا محادثة خاصة معه: لا يمكن مراسلته
+                continue
+            name = (getattr(user, "full_name", None) or getattr(user, "first_name", "") or "").strip()
+            found.append({"id": int(user.id), "name": name,
+                          "username": (getattr(user, "username", "") or "").strip(),
+                          "chat_type": "group", "chat_title": title, "chat_id": cid})
+        return found
+
+    results = await asyncio.gather(*[scan(cid, title) for cid, title in groups.items()]) if groups else []
+    merged = {}
+    for rows in results:
+        for row in rows:
+            merged.setdefault(row["id"], row)
+    _group_admins = merged
+    _group_admins_at = time.time()
+    return _group_admins
 
 
 def supervisor_label(item):
@@ -2024,16 +2098,13 @@ def supervisors_list():
     for cid, info in channels_registry().items():
         add(info.get("creator_id"), info.get("creator_name"), info.get("creator_username"),
             info.get("chat_type") or "channel", info.get("title"), cid)
-    try:
-        with open(ADDITIONS_FILE, "r", encoding="utf-8") as f:
-            entries = json.load(f)
-    except Exception:
-        entries = []
-    if isinstance(entries, list):
-        for entry in entries:
-            added = entry.get("added_by") or {}
-            add(added.get("id"), added.get("first_name"), added.get("username"),
-                entry.get("chat_type"), entry.get("chat_title"), entry.get("chat_id"))
+    for entry in additions_entries():
+        added = entry.get("added_by") or {}
+        add(added.get("id"), added.get("first_name"), added.get("username"),
+            entry.get("chat_type"), entry.get("chat_title"), entry.get("chat_id"))
+    for row in list(_group_admins.values()):    # مشرفو المجموعات الذين لهم محادثة خاصة مع البوت
+        add(row.get("id"), row.get("name"), row.get("username"),
+            row.get("chat_type") or "group", row.get("chat_title"), row.get("chat_id"))
     return sorted(seen.values(), key=lambda x: (x["name"], x["id"]))
 
 
@@ -2060,7 +2131,8 @@ def supervisors_page_text(page):
         nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"ow:su1:{page + 1}"))
     if nav:
         rows.append(nav)
-    rows.append([InlineKeyboardButton("رجوع", callback_data="ow:sup")])
+    rows.append([InlineKeyboardButton("🔄 تحديث القائمة", callback_data="ow:su5"),
+                 InlineKeyboardButton("رجوع", callback_data="ow:sup")])
     return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
 
 
@@ -2069,6 +2141,7 @@ def supervisors_menu_markup(items_count):
         [InlineKeyboardButton("👤 إرسال إلى واحد من القائمة", callback_data="ow:su1:0")],
         [InlineKeyboardButton("🔢 إرسال إلى معرّف", callback_data="ow:su4")],
         [InlineKeyboardButton(f"📣 إرسال إلى الجميع ({items_count})", callback_data="ow:sua")],
+        [InlineKeyboardButton("🔄 تحديث القائمة", callback_data="ow:su5")],
         [InlineKeyboardButton("رجوع", callback_data="ow:home")],
     ])
 
@@ -2652,6 +2725,10 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
         context.application.create_task(run_broadcast(context.bot, item if "mid" in item else item.get("text", "")))
         await say("بدأ الإرسال. سأخبرك بالنتيجة عند الانتهاء.")
     elif act == "sup":
+        try:
+            await refresh_group_admins(bot, force=True)   # يقرأ مشرفي المجموعات عند الفتح
+        except Exception:   # noqa: BLE001 - التحديث لا يجوز أن يُفشل اللوحة
+            logger.exception("تعذر تحديث مشرفي المجموعات")
         items = supervisors_list()
         await say(f"📣 مراسلة المشرفين: {len(items)} شخصاً (مشرفو القنوات والمجموعات ومن أضاف البوت).\n"
                   "اختر: إرسال إلى واحد بعينه، أو إلى الجميع.",
@@ -2661,7 +2738,18 @@ async def owner_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data:
             page = int(arg[0]) if arg else 0
         except ValueError:
             page = 0
+        try:
+            await refresh_group_admins(bot)
+        except Exception:   # noqa: BLE001
+            logger.exception("تعذر تحديث مشرفي المجموعات")
         text, markup = supervisors_page_text(page)
+        await say(text, markup)
+    elif act == "su5":
+        try:
+            await refresh_group_admins(bot, force=True)
+        except Exception:   # noqa: BLE001
+            logger.exception("تعذر تحديث مشرفي المجموعات")
+        text, markup = supervisors_page_text(0)
         await say(text, markup)
     elif act == "su2":
         try:
