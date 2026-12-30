@@ -4059,10 +4059,6 @@ def channels_list_markup_from(entries):
                                  for cid, info in entries])
 
 
-def channels_list_markup(user_id):
-    return channels_list_markup_from(channels_for_user(user_id))
-
-
 async def cmd_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """أمر /qana: قائمة قنوات المستخدم وإعداداتها."""
     user, chat = update.effective_user, update.effective_chat
