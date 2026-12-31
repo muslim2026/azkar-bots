@@ -509,6 +509,20 @@ FAST_TEXT_W = (
     "رواه الترمذي والنسائي.\n\n"
     "لإيقاف هذا التذكير: /siyam"
 )
+FAST_TEXT_F_CH = (
+    "🌙 تذكير بصيامك {when} {day} — يُستحب صيامه.\n"
+    "قال النبي ﷺ: «تُعرض الأعمال يوم الاثنين والخميس، فأحب أن يُعرض عملي وأنا صائم».\n"
+    "رواه الترمذي."
+)
+FAST_TEXT_W_CH = (
+    "🌕 تذكير بصيامك {when} {n} من الشهر الهجري، وهو من الأيام البيض — يُستحب صيامه.\n"
+    "قال النبي ﷺ لأبي ذر رضي الله عنه: «إذا صمتَ من الشهر ثلاثة أيام، فصُم ثلاث عشرة وأربع عشرة وخمس عشرة».\n"
+    "رواه الترمذي والنسائي."
+)
+# مسار القنوات: لا أزرار ولا أوامر مكتوبة. التعليق وحده، ثم التسجيل.
+CHANNEL_DAILY_CAPTIONS = {"s": "أذكار الصباح", "m": "أذكار المساء"}
+CHANNEL_WELCOME_TEXT = ("📢 أُضيف بوت الأذكار إلى هذه القناة. "
+                        "سيصل تذكير أذكار الصباح والمساء وتذكير الصيام في أوقاتهما.")
 PREDAWN_BEFORE_HOUR = 5   # وقت إرسال بين 00:00 و04:59 يصل فجر يوم الصيام نفسه (قبل الفجر) فيُقال «اليوم» لا «غداً»
 
 
@@ -1221,6 +1235,53 @@ def schedule_fast(application, chat_id):
         )
 
 
+def fast_text_channel(kind, day, adj=0, when="غداً"):
+    """نص تذكير الصيام للقناة: نفس الحديث، بلا سطر أوامر."""
+    if kind == "w":
+        return FAST_TEXT_W_CH.format(when=when, n=hijri_of(day, adj)[2])
+    return FAST_TEXT_F_CH.format(when=when, day=WEEKDAY_AR[day.weekday()])
+
+
+async def send_channel_daily(bot, chat_id, kind):
+    """مسار القنوات لأذكار الصباح والمساء: الصورة وتعليق واحد فقط، ثم التسجيل. بلا أزرار وبلا أوامر."""
+    caption = CHANNEL_DAILY_CAPTIONS.get(kind)
+    if not caption:
+        return
+    photo = owner_store.fast_photo("d:" + kind)
+    sent = False
+    if photo:
+        try:
+            await bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=caption)
+            sent = True
+        except TelegramError as exc:
+            logger.warning("تعذّر إرسال صورة %s إلى القناة %s: %s", caption, chat_id, sanitize(exc))
+    if not sent:
+        await bot.send_message(chat_id=chat_id, text=caption)
+    entry = owner_store.audio(kind)
+    if entry:
+        try:
+            await send_media_by_id(bot, chat_id, entry)
+        except TelegramError as exc:
+            logger.warning("تعذّر إرسال تسجيل %s إلى القناة %s: %s", caption, chat_id, sanitize(exc))
+
+
+async def send_channel_fast(bot, chat_id, kind, target, adj, when):
+    """مسار القنوات لتذكير الصيام: الصورة مع نصها، بلا أزرار وبلا أمر مكتوب."""
+    text = fast_text_channel(kind, target, adj, when)
+    photo = None
+    if kind == "f":
+        day_key = {0: "f:mon", 3: "f:thu"}.get(target.weekday())
+        photo = (owner_store.fast_photo(day_key) if day_key else None) or owner_store.fast_photo(kind)
+    else:
+        photo = owner_store.fast_photo(kind)
+    if photo and len(text) <= 1024:
+        await bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text)
+        return
+    if photo:
+        await bot.send_photo(chat_id=chat_id, photo=photo["file_id"])
+    await bot.send_message(chat_id=chat_id, text=text)
+
+
 async def send_fast_prompt(context: ContextTypes.DEFAULT_TYPE):
     """في موعد التذكير: إن كان غداً يوم صيام مستحب لهذه المحادثة تُرسل رسالة واحدة (مع الصورة إن وُجدت وكانت مفعّلة)."""
     chat_id, kind = context.job.chat_id, context.job.data
@@ -1238,6 +1299,20 @@ async def send_fast_prompt(context: ContextTypes.DEFAULT_TYPE):
     wanted = fast_kinds_for(target, enabled, adj)
     if kind not in wanted:
         # رسالة الأيام البيض تُرسل من مهمتها هي؛ ومهمة الاثنين/الخميس تسكت إن أغنت عنها
+        return
+    if chat_type_of(chat_id) == "channel":      # مسار القنوات المستقل: بلا أزرار وبلا أوامر
+        try:
+            await send_channel_fast(context.bot, chat_id, kind, target, adj, "اليوم" if predawn else "غداً")
+        except Forbidden:
+            forget_chat(context, chat_id)
+        except BadRequest as exc:
+            lowered = str(exc).lower()
+            if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
+                forget_chat(context, chat_id)
+            else:
+                logger.warning("تعذر إرسال تذكير صيام القناة %s إلى %s: %s", kind, chat_id, exc)
+        except TelegramError:
+            logger.exception("خطأ أثناء إرسال تذكير صيام القناة %s إلى %s", kind, chat_id)
         return
     text = fast_text(kind, target, adj, "اليوم" if predawn else "غداً")
     rows = [[InlineKeyboardButton("⏹ إيقاف تذكير الصيام", callback_data="fs:all:stop"),
@@ -1370,7 +1445,23 @@ async def send_daily_prompt(context: ContextTypes.DEFAULT_TYPE):
     if kind not in DAILY_KINDS:
         return
     cfg = store.get_daily(chat_id, kind)
-    if not cfg["on"] or store.is_paused(chat_id) or not load_daily_items(kind):
+    if not cfg["on"] or store.is_paused(chat_id):
+        return
+    if chat_type_of(chat_id) == "channel":      # مسار القنوات المستقل: صورة + تعليق + تسجيل، بلا أزرار
+        try:
+            await send_channel_daily(context.bot, chat_id, kind)
+        except Forbidden:
+            forget_chat(context, chat_id)
+        except BadRequest as exc:
+            lowered = str(exc).lower()
+            if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
+                forget_chat(context, chat_id)
+            else:
+                logger.warning("تعذر إرسال أذكار القناة %s إلى %s: %s", kind, chat_id, exc)
+        except TelegramError:
+            logger.exception("خطأ أثناء إرسال أذكار القناة %s إلى %s", kind, chat_id)
+        return
+    if not load_daily_items(kind):
         return
     title, icon = DAILY_KINDS[kind][1], DAILY_KINDS[kind][2]
     rows = [[InlineKeyboardButton("ابدأ الأذكار", callback_data=f"dz:{kind}:go:0")],
@@ -1617,6 +1708,9 @@ def sleep_tz_label(offset):
 async def send_welcome(bot, chat_id, text=None, preview=False):
     """رسالة الترحيب عند /start وأول استخدام: الصورة مرفقة بالنص + القائمة الرئيسية بالأزرار.
     الصورة: معرّف رفعه المالك أولاً، ثم الملف المحلي، ثم النص وحده. text/preview لمعاينة المالك."""
+    if chat_type_of(chat_id) == "channel":      # القناة: لا لوحة أزرار ولا إشارة إلى أوامر
+        await bot.send_message(chat_id=chat_id, text=CHANNEL_WELCOME_TEXT)
+        return
     markup = main_menu_keyboard(chat_id)
     message = text if text is not None else current_start_text()
     caption = message if len(message) <= 1024 else None
