@@ -21,6 +21,7 @@
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -31,6 +32,11 @@ import sys
 import tempfile
 import time
 import threading
+
+try:                      # قفل بين العمليات (POSIX). على غير POSIX يمضي البوت بلا قفل.
+    import fcntl
+except ImportError:       # pragma: no cover
+    fcntl = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
@@ -588,6 +594,8 @@ class ChatStore:
         self.last_error = None
         self.last_save_error = None
         self.startup_note = None
+        self._deleted = set()          # مفاتيح حُذفت في هذه العملية: لا تُعاد من القرص عند الدمج
+        self._last_saved_digest = None # بصمة آخر نسخة كتبناها: نعرف بها أن نسخة أخرى كتبت بعدنا
         self.load()
 
     @staticmethod
@@ -605,6 +613,7 @@ class ChatStore:
         وإن كان مفقوداً وتوجد نسخ احتياطية تُستعاد أحدثها. لا يبدأ البوت بسجل فارغ إن وُجدت نسخة سليمة."""
         try:
             self.chats = self._read_chats(self.path)
+            self._last_saved_digest = self._file_digest()
             return
         except FileNotFoundError:
             reason = "missing"
@@ -652,7 +661,7 @@ class ChatStore:
             return None
         path, chats = found
         self.chats = chats
-        self.save()
+        self.save(replace=True)
         return path
 
     def backup_now(self):
@@ -691,16 +700,55 @@ class ChatStore:
                 pass
         return target
 
-    def save(self):
-        """حفظ آمن: كتابة في ملف مؤقت ثم استبدال الأصلي حتى لا يتلف السجل."""
+    def _file_digest(self, path=None):
+        """بصمة محتوى ملف السجل، أو None إن تعذّرت قراءته."""
+        try:
+            with open(path or self.path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return None
+
+    def _merge_with_disk(self):
+        """قبل الكتابة: إن كتبت نسخة أخرى في الملف بعدنا نضيف محادثاتها التي لا نملكها.
+        لا يُحذف شيء، وعند التعارض في المحادثة نفسها تبقى نسختنا (الأحدث في هذه العملية)."""
+        if self._last_saved_digest is None:
+            return 0
+        if self._file_digest() == self._last_saved_digest:
+            return 0                       # الملف كما تركناه: لا شيء من نسخة أخرى
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                disk = json.load(f).get("chats")
+        except (OSError, ValueError, AttributeError):
+            return 0
+        if not isinstance(disk, dict):
+            return 0
+        added = 0
+        for key, value in disk.items():
+            if key in self._deleted or key in self.chats:
+                continue
+            self.chats[key] = value
+            added += 1
+        if added:
+            logger.warning("دُمجت %d محادثة كتبتها نسخة أخرى من البوت أثناء عملنا", added)
+        return added
+
+    def save(self, replace=False):
+        """حفظ آمن: قفل بين العمليات، ثم دمج ما كتبته نسخة أخرى، ثم كتابة في ملف مؤقت واستبدال.
+        replace=True للاستعادة: تُكتب الحالة كما هي بلا دمج."""
         self.last_save_error = None
         try:
             directory = os.path.dirname(self.path) or "."
             os.makedirs(directory, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".chats_", suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"chats": self.chats}, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self.path)
+            with data_write_lock():
+                if not replace:
+                    self._merge_with_disk()
+                payload = json.dumps({"chats": self.chats}, ensure_ascii=False, indent=2)
+                fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".chats_", suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                os.replace(tmp_path, self.path)
+                self._last_saved_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                self._deleted.clear()
         except OSError as exc:
             self.last_save_error = str(exc)
             logger.exception("فشل حفظ ملف البيانات %s", self.path)
@@ -712,6 +760,7 @@ class ChatStore:
     def register(self, chat_id, title="", chat_type="private"):
         """يضيف المحادثة إن كانت جديدة. يعيد True إذا كانت إضافة جديدة."""
         k = self.key(chat_id)
+        self._deleted.discard(k)
         if k in self.chats:
             return False
         self.chats[k] = {"mode": MODE_NORMAL, "title": title, "type": chat_type}
@@ -728,7 +777,9 @@ class ChatStore:
         return True
 
     def unregister(self, chat_id):
-        if self.chats.pop(self.key(chat_id), None) is not None:
+        key = self.key(chat_id)
+        self._deleted.add(key)             # لا تُعاد من القرص إن كتبتها نسخة أخرى
+        if self.chats.pop(key, None) is not None:
             self.save()
 
     def set_mode(self, chat_id, mode):
@@ -991,6 +1042,49 @@ class ChatStore:
 
     def all_chats(self):
         return dict(self.chats)
+
+
+DATA_LOCK_FILE = os.path.join(DATA_DIR, "chats_data.lock")
+DATA_LOCK_TIMEOUT = 1.5      # ثوانٍ: مهلة قصيرة، وبعدها نكتب بلا قفل بدل أن يتعطّل البوت
+
+
+@contextlib.contextmanager
+def data_write_lock(timeout=DATA_LOCK_TIMEOUT, path=None):
+    """قفل ملف بين العمليات قبل الكتابة في سجل المحادثات: يمنع نسختين من الكتابة في اللحظة نفسها.
+    عند تعذّر القفل خلال المهلة يُسجَّل تحذير ونمضي (لا يتعطّل البوت أبداً بسبب القفل)."""
+    lock_path = path or DATA_LOCK_FILE
+    handle, locked = None, False
+    if fcntl is not None:
+        try:
+            handle = open(lock_path, "a+")
+        except OSError as exc:
+            logger.warning("تعذّر فتح ملف قفل الكتابة %s: %s — سأكتب بلا قفل", lock_path, sanitize(exc))
+            handle = None
+    if handle is not None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning("لم أستطع أخذ قفل الكتابة خلال %.1f ثانية — سأكتب بلا قفل", timeout)
+                    break
+                time.sleep(0.02)
+    try:
+        yield locked
+    finally:
+        if handle is not None:
+            if locked:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                handle.close()
+            except OSError:
+                pass
 
 
 store = ChatStore(DATA_FILE, BACKUP_DIR)
@@ -2696,7 +2790,7 @@ def apply_restore(application, chats):
     previous = store.chats
     store.chats = chats
     store.last_save_error = None
-    store.save()
+    store.save(replace=True)
     if store.last_save_error:
         store.chats = previous
         return False, "تعذّر حفظ الملف، فأبقيت الحالة الحالية كما هي."
@@ -2715,7 +2809,7 @@ def apply_restore(application, chats):
     except Exception as e:   # فشل الجدولة: نرجع الحالة السابقة كاملة (ملف + جداول)
         logger.exception("فشلت إعادة الجدولة بعد الاستعادة")
         store.chats = previous
-        store.save()
+        store.save(replace=True)
         try:
             reschedule(previous)
         except Exception:
@@ -4220,6 +4314,32 @@ def channel_interval_markup(cid, index):
     return InlineKeyboardMarkup(rows)
 
 
+def channel_daily_hours_markup(cid, kind):
+    """24 ساعة كأزرار لوقت الصباح أو المساء في قناة (لا كتابة أبداً داخل القناة)."""
+    buttons = [InlineKeyboardButton(f"{h:02d}:00", callback_data=f"ch:tv:{cid}:{kind}:{h:02d}")
+               for h in range(24)]
+    rows = [buttons[i:i + 4] for i in range(0, 24, 4)]
+    rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def channel_fast_hours_markup(cid):
+    """24 ساعة كأزرار لوقت تذكير الصيام في قناة."""
+    buttons = [InlineKeyboardButton(f"{h:02d}:00", callback_data=f"ch:fsv:{cid}:{h:02d}")
+               for h in range(24)]
+    rows = [buttons[i:i + 4] for i in range(0, 24, 4)]
+    rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def channel_fast_time_markup(cid):
+    """أوقات جاهزة لتذكير الصيام + «وقت آخر» بأزرار الساعات."""
+    rows = [[InlineKeyboardButton(t, callback_data=f"ch:fsv:{cid}:{t}")] for t in FAST_PRESETS]
+    rows.append([InlineKeyboardButton("وقت آخر 🕘", callback_data=f"ch:fsx:{cid}")])
+    rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
+    return InlineKeyboardMarkup(rows)
+
+
 def channel_sleep_panel(cid):
     """شاشة وقت النوم لقناة: نص ولوحة."""
     on = store.get_sleep_tz(cid) is not None
@@ -4234,8 +4354,18 @@ def channel_sleep_panel(cid):
     rows = [first,
             [InlineKeyboardButton("من 11 ليلاً إلى 6 صباحاً", callback_data=f"ch:slw:{cid}:23:6")],
             [InlineKeyboardButton("من 12 ليلاً إلى 5 صباحاً", callback_data=f"ch:slw:{cid}:0:5")],
+            [InlineKeyboardButton("من 10 ليلاً إلى 5 صباحاً", callback_data=f"ch:slw:{cid}:22:5")],
+            [InlineKeyboardButton("من 1 بعد منتصف الليل إلى 6", callback_data=f"ch:slw:{cid}:1:6")],
             [InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")]]
     return text, InlineKeyboardMarkup(rows)
+
+
+def daily_time_line(cid, kind):
+    """سطر وقت الصباح أو المساء في قناة: «مفعّل 07:00» أو «متوقف»."""
+    cfg = store.get_daily(cid, kind)
+    if cfg["on"] and cfg["time"]:
+        return f"مفعّل {cfg['time']}"
+    return "متوقف"
 
 
 def fast_state_text(cid):
@@ -4278,8 +4408,9 @@ def channel_panel(cid):
         [InlineKeyboardButton("🕒 وقت الصباح", callback_data=f"ch:ts:{cid}"),
          InlineKeyboardButton("🕒 وقت المساء", callback_data=f"ch:tm:{cid}")],
         [InlineKeyboardButton("🌙 تذكير الصيام", callback_data=f"ch:fs:{cid}"),
-         InlineKeyboardButton("🌍 الدولة", callback_data=f"ch:tz:{cid}")],
-        [InlineKeyboardButton("↩️ رجوع إلى القنوات", callback_data="ch:list")],
+         InlineKeyboardButton("🕒 وقت الصيام", callback_data=f"ch:fst:{cid}")],
+        [InlineKeyboardButton("🌍 الدولة", callback_data=f"ch:tz:{cid}"),
+         InlineKeyboardButton("↩️ رجوع إلى القنوات", callback_data="ch:list")],
     ]
     return text, InlineKeyboardMarkup(rows)
 
@@ -4436,11 +4567,40 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         presets = ("04:00", "05:00", "06:00", "07:00", "08:00") if kind == "s" else (
             "16:00", "17:00", "18:00", "19:00", "20:00", "21:00")
         rows = [[InlineKeyboardButton(t, callback_data=f"ch:tv:{cid}:{kind}:{t}")] for t in presets]
-        await bot.send_message(chat.id, "اختر الوقت:", reply_markup=InlineKeyboardMarkup(rows))
+        rows.append([InlineKeyboardButton("وقت آخر 🕘", callback_data=f"ch:tsx:{cid}:{kind}")])
+        rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
+        await bot.send_message(chat.id, f"🕒 {DAILY_KINDS[kind][1]} الآن: {daily_time_line(cid, kind)}\nاختر الوقت:",
+                               reply_markup=InlineKeyboardMarkup(rows))
+        return
+    elif action == "tsx" and len(parts) > 3 and parts[3] in DAILY_KINDS:
+        kind = parts[3]
+        await bot.send_message(chat.id, f"اختر ساعة {DAILY_KINDS[kind][1]}:",
+                               reply_markup=channel_daily_hours_markup(cid, kind))
         return
     elif action == "tv" and len(parts) > 4:
-        store.set_daily(cid, parts[3], time_str=parts[4])
+        parsed = parse_time(parts[4] + (":" + parts[5] if len(parts) > 5 else ""))
+        if parsed is None:
+            return
+        store.set_daily(cid, parts[3], time_str=format_time(*parsed))
         schedule_daily(context.application, cid)
+    elif action == "fst":                  # وقت تذكير الصيام للقناة
+        await bot.send_message(
+            chat.id,
+            f"🕒 تذكير الصيام الآن: {fast_state_text(cid)}\nاختر وقت وصول التذكير (مساء اليوم السابق للصيام):",
+            reply_markup=channel_fast_time_markup(cid))
+        return
+    elif action == "fsx":
+        await bot.send_message(chat.id, "اختر ساعة تذكير الصيام:",
+                               reply_markup=channel_fast_hours_markup(cid))
+        return
+    elif action == "fsv" and len(parts) > 3:
+        parsed = parse_time(parts[3] + (":" + parts[4] if len(parts) > 4 else ""))
+        if parsed is None:
+            return
+        tstr = format_time(*parsed)
+        for kind in FAST_KINDS:
+            store.set_fast(cid, kind, on=store.get_fast(cid, kind)["on"], time_str=tstr)
+        schedule_fast(context.application, cid)
     text, markup = channel_panel(cid)
     await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
 
