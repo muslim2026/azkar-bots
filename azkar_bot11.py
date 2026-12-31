@@ -521,8 +521,6 @@ FAST_TEXT_W_CH = (
 )
 # مسار القنوات: لا أزرار ولا أوامر مكتوبة. التعليق وحده، ثم التسجيل.
 CHANNEL_DAILY_CAPTIONS = {"s": "أذكار الصباح", "m": "أذكار المساء"}
-CHANNEL_WELCOME_TEXT = ("📢 أُضيف بوت الأذكار إلى هذه القناة. "
-                        "سيصل تذكير أذكار الصباح والمساء وتذكير الصيام في أوقاتهما.")
 PREDAWN_BEFORE_HOUR = 5   # وقت إرسال بين 00:00 و04:59 يصل فجر يوم الصيام نفسه (قبل الفجر) فيُقال «اليوم» لا «غداً»
 
 
@@ -1137,9 +1135,36 @@ async def can_edit_settings(update, context):
     return bool(chat is not None and chat.type in ("group", "supergroup") and store.open_settings(chat.id))
 
 
+CHANNEL_PRIVATE_ONLY_TEXT = (
+    "⚙️ إعدادات القناة من الخاص فقط، حتى لا تصل القناة أوامر ولا تأكيدات ولا أزرار.\n"
+    "افتح محادثتي الخاصة وأرسل /qana (أو اضغط «📢 إعدادات القنوات») لتضبط كل شيء."
+)
+
+
+async def reply_channel_command_in_private(bot, user):
+    """أمر كُتب داخل قناة: لا شيء يُرسل إلى القناة ولا إعداد يُغيَّر — توجيه واحد في الخاص إن وُجد."""
+    if user is None or getattr(user, "is_bot", False):
+        return False
+    if not has_private_chat(user.id):
+        return False
+    try:
+        await bot.send_message(user.id, CHANNEL_PRIVATE_ONLY_TEXT)
+        return True
+    except TelegramError as exc:
+        logger.warning("تعذّر توجيه أمر القناة إلى خاص %s: %s", user.id, sanitize(exc))
+        return False
+
+
 def admin_only(handler):
-    """يغلّف أمراً: في المجموعات يُتجاهل بصمت إن لم يكن مرسله مشرفاً (أو عضواً والإعدادات مفتوحة للجميع)."""
+    """يغلّف أمراً: في المجموعات يُتجاهل بصمت إن لم يكن مرسله مشرفاً (أو عضواً والإعدادات مفتوحة للجميع).
+    وفي القناة: لا تنفيذ ولا ردّ داخل القناة — المشرف يُوجَّه إلى الخاص وحده."""
     async def wrapper(update, context):
+        chat = update.effective_chat
+        if chat is not None and chat.type == "channel":
+            if not await is_chat_admin(update, context):
+                return
+            await reply_channel_command_in_private(context.bot, update.effective_user)
+            return
         if not await can_edit_settings(update, context):
             return
         await handler(update, context)
@@ -1708,8 +1733,8 @@ def sleep_tz_label(offset):
 async def send_welcome(bot, chat_id, text=None, preview=False):
     """رسالة الترحيب عند /start وأول استخدام: الصورة مرفقة بالنص + القائمة الرئيسية بالأزرار.
     الصورة: معرّف رفعه المالك أولاً، ثم الملف المحلي، ثم النص وحده. text/preview لمعاينة المالك."""
-    if chat_type_of(chat_id) == "channel":      # القناة: لا لوحة أزرار ولا إشارة إلى أوامر
-        await bot.send_message(chat_id=chat_id, text=CHANNEL_WELCOME_TEXT)
+    if chat_type_of(chat_id) == "channel":      # القناة: لا ترحيب ولا أزرار ولا أوامر — تعريف المالك يصل على الخاص وحده
+        logger.info("تخطّي رسالة الترحيب داخل القناة %s: لا رسائل تعريف في القناة", chat_id)
         return
     markup = main_menu_keyboard(chat_id)
     message = text if text is not None else current_start_text()
@@ -3369,6 +3394,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if query is None or chat is None:
         return
+    if chat.type == "channel":   # لا أزرار في القناة: أي زر قديم فيها يُتجاهل بلا أي رد
+        await query.answer()
+        return
     data = query.data or ""
     bot = context.bot
     if data.startswith("ch:"):   # أزرار إعدادات القنوات: من الخاص، لصاحب القناة أو مشرف فيها
@@ -3803,6 +3831,8 @@ async def on_bot_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for member in message.new_chat_members:
         if member.id == bot_id:
             chat = update.effective_chat
+            if chat is None or chat.type == "channel":
+                return          # القنوات لها معالجها المستقل on_channel_added، وبلا ترحيب داخل القناة
             actor = message.from_user
             if store.register(chat.id, chat.title or "", chat.type):
                 record_bot_addition(chat, actor)
@@ -4609,6 +4639,8 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     message = update.effective_message
     if chat is None or user is None or message is None or not message.text:
+        return False
+    if chat.type == "channel":      # لا كتابة قيم ولا تأكيدات داخل القناة
         return False
     pending = context.application.bot_data.get("await_time", {})
     state = pending.get((chat.id, user.id))
