@@ -49,7 +49,7 @@ from telegram import (
     InlineKeyboardMarkup,
     Update,
 )
-from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 try:
     from hijri_converter import Gregorian
 except ImportError:   # بدونها لا يعمل تذكير الأيام البيض فقط
@@ -996,6 +996,15 @@ class ChatStore:
 store = ChatStore(DATA_FILE, BACKUP_DIR)
 
 
+def as_chat_id(key):
+    """معرّف المحادثة الرقمي من مفتاح السجل، أو None إن كان المفتاح غير رقمي (ملف معدّل يدوياً مثلاً).
+    مفتاح واحد غير رقمي يجب ألا يمنع الإقلاع ولا يوقف رسالة للجميع."""
+    try:
+        return int(key)
+    except (TypeError, ValueError):
+        return None
+
+
 # ============================== المنطق ==============================
 
 def reminder_text(chat_id):
@@ -1276,16 +1285,16 @@ async def send_channel_daily(bot, chat_id, kind):
     sent = False
     if photo:
         try:
-            await bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=caption)
+            await safe_send(lambda: bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=caption))
             sent = True
         except TelegramError as exc:
             logger.warning("تعذّر إرسال صورة %s إلى القناة %s: %s", caption, chat_id, sanitize(exc))
     if not sent:
-        await bot.send_message(chat_id=chat_id, text=caption)
+        await safe_send(lambda: bot.send_message(chat_id=chat_id, text=caption))
     entry = owner_store.audio(kind)
     if entry:
         try:
-            await send_media_by_id(bot, chat_id, entry)
+            await safe_send(lambda: send_media_by_id(bot, chat_id, entry))
         except TelegramError as exc:
             logger.warning("تعذّر إرسال تسجيل %s إلى القناة %s: %s", caption, chat_id, sanitize(exc))
 
@@ -1300,11 +1309,11 @@ async def send_channel_fast(bot, chat_id, kind, target, adj, when):
     else:
         photo = owner_store.fast_photo(kind)
     if photo and len(text) <= 1024:
-        await bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text)
+        await safe_send(lambda: bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text))
         return
     if photo:
-        await bot.send_photo(chat_id=chat_id, photo=photo["file_id"])
-    await bot.send_message(chat_id=chat_id, text=text)
+        await safe_send(lambda: bot.send_photo(chat_id=chat_id, photo=photo["file_id"]))
+    await safe_send(lambda: bot.send_message(chat_id=chat_id, text=text))
 
 
 async def send_fast_prompt(context: ContextTypes.DEFAULT_TYPE):
@@ -1357,15 +1366,15 @@ async def send_fast_prompt(context: ContextTypes.DEFAULT_TYPE):
         if photo:
             try:
                 if len(text) <= 1024:
-                    await context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text, reply_markup=markup)
+                    await safe_send(lambda: context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text, reply_markup=markup))
                     return
-                await context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"])
+                await safe_send(lambda: context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"]))
             except Forbidden:
                 raise
             except TelegramError as exc:
                 logger.warning("تعذّر إرسال صورة تذكير الصيام إلى %s: %s", chat_id, sanitize(exc))
                 notify_owner_later(context.bot, f"⚠️ تعذّر إرسال صورة تذكير {FAST_KINDS[kind][0]}، أُرسل النص وحده. قد يلزم رفعها من جديد.", key=f"fastimg:{kind}", gap=3600)
-        await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+        await safe_send(lambda: context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup))
     except Forbidden:
         forget_chat(context, chat_id)
     except BadRequest as exc:
@@ -1410,11 +1419,51 @@ def forget_chat(context, chat_id):
 
 
 RETRY_DELAYS = (2, 5)  # ثوانٍ بين محاولات الإرسال عند أخطاء الشبكة (2 ثم 5)
+FLOOD_WAIT_CAP = 30    # أقصى انتظار نلتزم به عند حدّ تيليجرام (RetryAfter) داخل المهمة
+
+
+async def safe_send(send_call, tries=2, cap=FLOOD_WAIT_CAP):
+    """إرسال واحد مع إعادة محاولة عند حدّ معدل تيليجرام (RetryAfter) فقط.
+    أي خطأ آخر يمرّ كما هو إلى معالجه الأصلي، فلا يتغيّر سلوك بقية الأخطاء."""
+    for attempt in range(1, tries + 1):
+        try:
+            return await send_call()
+        except RetryAfter as exc:
+            if attempt >= tries:
+                raise
+            await asyncio.sleep(min(max(int(getattr(exc, "retry_after", 1) or 1), 1), cap))
+
+
+async def send_with_retries(send_call, chat_id, delays=RETRY_DELAYS):
+    """ينفّذ إرسالاً واحداً ويعيد المحاولة عند أخطاء الشبكة (TimedOut/NetworkError) وعند حدّ تيليجرام (RetryAfter).
+    Forbidden وBadRequest يمرّان فوراً إلى المُستدعي: BadRequest صنف فرعي من NetworkError، فلا يجوز أن يُبتلع هنا."""
+    attempts = len(delays) + 1
+    wait_override = None
+    for attempt in range(1, attempts + 1):
+        if attempt > 1:
+            await asyncio.sleep(delays[attempt - 2] if wait_override is None else wait_override)
+        wait_override = None
+        try:
+            return await send_call()
+        except (Forbidden, BadRequest):
+            raise
+        except RetryAfter as exc:      # حدّ تيليجرام: انتظار ثم محاولة أخرى، وليس عيب صلاحيات
+            wait_override = min(max(int(getattr(exc, "retry_after", 1) or 1), 1), FLOOD_WAIT_CAP)
+            if attempt >= attempts:
+                raise
+            logger.warning("حدّ إرسال من تيليجرام إلى %s: انتظار %d ثانية (محاولة %d من %d)",
+                           chat_id, wait_override, attempt, attempts)
+        except (TimedOut, NetworkError) as exc:
+            if attempt >= attempts:
+                raise
+            logger.warning("تعذر الإرسال إلى %s (محاولة %d من %d): %s — إعادة المحاولة بعد %d ثانية",
+                           chat_id, attempt, attempts, exc, delays[attempt - 1])
 
 
 async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
     """المهمة الدورية: ترسل الذكر المناسب لنمط المحادثة حسب مدتها، مع احترام الإيقاف المؤقت ووقت النوم.
-    عند TimedOut/NetworkError تعيد المحاولة حتى 3 محاولات (2 ثم 5 ثوانٍ)، ولا تعيدها عند Forbidden أو BadRequest."""
+    عند TimedOut/NetworkError أو حدّ تيليجرام تعيد المحاولة حتى 3 محاولات (2 ثم 5 ثوانٍ أو مهلة تيليجرام).
+    Forbidden وBadRequest يُعالجان فوراً بلا إعادة (BadRequest صنف فرعي من NetworkError، ويُستثنى صريحاً)."""
     chat_id = context.job.chat_id
     if store.is_paused(chat_id):
         logger.info("تخطّي التذكير إلى %s: الإيقاف المؤقت مفعّل (paused)", chat_id)
@@ -1423,44 +1472,36 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
         logger.info("تخطّي التذكير إلى %s: وقت النوم (sleep)", chat_id)
         return  # وقت النوم: لا إرسال من 11 ليلاً إلى 6 صباحاً بتوقيت المحادثة
     text = reminder_text(chat_id)
-    attempts = len(RETRY_DELAYS) + 1
-    for attempt in range(1, attempts + 1):
-        if attempt > 1:
-            await asyncio.sleep(RETRY_DELAYS[attempt - 2])
-        try:
-            await context.bot.send_message(chat_id=chat_id, text=text)
-        except (TimedOut, NetworkError) as exc:
-            if attempt < attempts:
-                logger.warning("تعذر الإرسال إلى %s (محاولة %d من %d): %s — إعادة المحاولة بعد %d ثانية",
-                               chat_id, attempt, attempts, exc, RETRY_DELAYS[attempt - 1])
-                continue
-            logger.exception("تعذر الإرسال إلى %s بعد %d محاولات", chat_id, attempts)
-            await note_send_failure(context.bot, chat_id)
-            return
-        except Forbidden:
-            logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
+    try:
+        await send_with_retries(lambda: context.bot.send_message(chat_id=chat_id, text=text), chat_id)
+    except RetryAfter:
+        logger.warning("تعذّر الإرسال إلى %s بسبب حدّ تيليجرام بعد كل المحاولات — سأعيد في الدورة القادمة", chat_id)
+        return
+    except Forbidden:
+        logger.info("البوت محظور أو مُزال من %s — سأوقف التذكير لهذه المحادثة", chat_id)
+        forget_chat(context, chat_id)
+        return
+    except BadRequest as exc:
+        lowered = str(exc).lower()
+        if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
+            logger.info("المحادثة %s لم تعد موجودة — سأوقف التذكير", chat_id)
             forget_chat(context, chat_id)
-            return
-        except BadRequest as exc:
-            lowered = str(exc).lower()
-            if "not found" in lowered or "upgraded" in lowered or "migrated" in lowered:
-                logger.info("المحادثة %s لم تعد موجودة — سأوقف التذكير", chat_id)
-                forget_chat(context, chat_id)
-            else:
-                logger.warning("تعذر الإرسال إلى %s: %s", chat_id, exc)
-                await note_send_failure(context.bot, chat_id)
-            return
-        except TelegramError:
-            logger.exception("خطأ أثناء الإرسال إلى %s", chat_id)
-            await note_send_failure(context.bot, chat_id)
-            return
         else:
-            logger.info("أُرسل التذكير إلى %s في %s", chat_id,
-                        datetime.now(timezone.utc).isoformat(timespec="seconds"))
-            note_send_ok(chat_id)
-            if store.get_mode(chat_id) == MODE_JUM3A:
-                store.advance_jum3a(chat_id)  # التالية في التذكير القادم
-            return
+            logger.warning("تعذر الإرسال إلى %s: %s", chat_id, exc)
+            await note_send_failure(context.bot, chat_id)
+        return
+    except (TimedOut, NetworkError):
+        logger.exception("تعذر الإرسال إلى %s بعد %d محاولات", chat_id, len(RETRY_DELAYS) + 1)
+        await note_send_failure(context.bot, chat_id)
+        return
+    except TelegramError:
+        logger.exception("خطأ أثناء الإرسال إلى %s", chat_id)
+        await note_send_failure(context.bot, chat_id)
+        return
+    logger.info("أُرسل التذكير إلى %s في %s", chat_id, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    note_send_ok(chat_id)
+    if store.get_mode(chat_id) == MODE_JUM3A:
+        store.advance_jum3a(chat_id)  # التالية في التذكير القادم
 
 
 async def send_daily_prompt(context: ContextTypes.DEFAULT_TYPE):
@@ -1507,21 +1548,21 @@ async def send_daily_prompt(context: ContextTypes.DEFAULT_TYPE):
         if photo:
             try:
                 if len(text) <= 1024:
-                    await context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text, reply_markup=markup)
+                    await safe_send(lambda: context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"], caption=text, reply_markup=markup))
                     sent_photo = True
                 else:
-                    await context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"])
+                    await safe_send(lambda: context.bot.send_photo(chat_id=chat_id, photo=photo["file_id"]))
             except Forbidden:
                 raise
             except TelegramError as exc:
                 logger.warning("تعذّر إرسال صورة %s إلى %s: %s", title, chat_id, sanitize(exc))
                 notify_owner_later(context.bot, f"⚠️ تعذّر إرسال صورة {title}، أُرسل النص وحده. قد يلزم رفعها من جديد.", key=f"dailyimg:{kind}", gap=3600)
         if not sent_photo:
-            await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+            await safe_send(lambda: context.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup))
         entry = owner_store.audio(kind) if media_on else None
         if entry:
             try:
-                await send_media_by_id(context.bot, chat_id, entry)
+                await safe_send(lambda: send_media_by_id(context.bot, chat_id, entry))
             except Forbidden:
                 raise
             except TelegramError as exc:
@@ -2074,7 +2115,7 @@ async def owner_reply_to_user(update, context):
 async def run_broadcast(bot, source):
     """إرسال رسالة المالك إلى كل المحادثات المسجلة بوتيرة هادئة، ثم تقرير بالنتيجة.
     source: نص، أو {"chat": معرّف محادثة المالك, "mid": رقم رسالته} فتُنسخ كما هي (نص أو صورة أو فيديو أو ملف... مع تعليقها أو بدونه)."""
-    targets = [k for k in list(store.chats) if k != str(OWNER_ID)]
+    targets = [k for k in list(store.chats) if k != str(OWNER_ID) and as_chat_id(k) is not None]
     ok, failed = 0, []
     for k in targets:
         try:
@@ -4780,11 +4821,18 @@ async def post_init(application: Application):
 
     saved = store.all_chats()
     logger.info("استعادة %d محادثة محفوظة من التشغيل السابق", len(saved))
+    skipped = 0
     for chat_id_str in saved:
-        chat_id = int(chat_id_str)
+        chat_id = as_chat_id(chat_id_str)
+        if chat_id is None:          # مفتاح تالف في الملف لا يجوز أن يمنع تشغيل البوت
+            skipped += 1
+            logger.warning("مفتاح محادثة غير رقمي في السجل — تخطّيته: %r", str(chat_id_str)[:40])
+            continue
         schedule_for_chat(application, chat_id)
         schedule_daily(application, chat_id)
         schedule_fast(application, chat_id)
+    if skipped:
+        logger.warning("تخطّي %d مفتاح محادثة تالف عند الإقلاع", skipped)
 
     # نسخة احتياطية عند كل تشغيل ثم كل ساعة (تُتجاهل إن لم تتغير البيانات)
     path = store.backup_now()
