@@ -4189,6 +4189,14 @@ def channel_mode_text(cid):
     return "الوضع العادي"
 
 
+def channel_tz_text(cid):
+    """سطر الدولة في شاشة القناة: الدولة التي اختارها المالك، أو الافتراضي مكة بوضوح."""
+    spec = store.get_tz_spec(cid, "daily")
+    if spec is None:
+        return "مكة المكرمة GMT+3 (افتراضي، لم تُختر دولة بعد)"
+    return spec_label(spec) or "غير معروفة"
+
+
 def sleep_state_text(cid):
     """حالة وقت النوم في قناة: «مفعّل من 11 ليلاً إلى 6 صباحاً» أو «متوقف»."""
     if store.get_sleep_tz(cid) is None:
@@ -4252,6 +4260,7 @@ def channel_panel(cid):
         f"• المدة: كل {store.get_interval(cid)} دقيقة\n"
         f"• النوع: {channel_mode_text(cid)}\n"
         f"• التذكير: {'موقوف مؤقتاً' if paused else 'يعمل'}\n"
+        f"• الدولة: {channel_tz_text(cid)}\n"
         f"• الصباح: {'مفعّل ' + ds['time'] if ds['on'] else 'متوقف'}\n"
         f"• المساء: {'مفعّل ' + dm['time'] if dm['on'] else 'متوقف'}\n"
         f"• الصيام: {fast_state_text(cid)}\n"
@@ -4268,7 +4277,8 @@ def channel_panel(cid):
          InlineKeyboardButton("إيقاف المساء" if dm["on"] else "تشغيل المساء", callback_data=f"ch:dm:{cid}")],
         [InlineKeyboardButton("🕒 وقت الصباح", callback_data=f"ch:ts:{cid}"),
          InlineKeyboardButton("🕒 وقت المساء", callback_data=f"ch:tm:{cid}")],
-        [InlineKeyboardButton("🌙 تذكير الصيام", callback_data=f"ch:fs:{cid}")],
+        [InlineKeyboardButton("🌙 تذكير الصيام", callback_data=f"ch:fs:{cid}"),
+         InlineKeyboardButton("🌍 الدولة", callback_data=f"ch:tz:{cid}")],
         [InlineKeyboardButton("↩️ رجوع إلى القنوات", callback_data="ch:list")],
     ]
     return text, InlineKeyboardMarkup(rows)
@@ -4360,6 +4370,31 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
     if action == "sl":                      # وقت النوم للقناة
         text, markup = channel_sleep_panel(cid)
         await bot.send_message(chat.id, text, reply_markup=markup)
+        return
+    if action == "tz":                      # دولة القناة: نفس قائمة الدول المستعملة في المسار العادي
+        await bot.send_message(
+            chat.id,
+            f"🌍 دولة القناة الآن: {channel_tz_text(cid)}\n"
+            "اختر الدولة التي تُحسب بها أذكار الصباح والمساء وتذكير الصيام ووقت النوم:",
+            reply_markup=country_keyboard(f"ch:zc:{cid}"))
+        return
+    if action == "zc" and len(parts) > 3:
+        try:
+            index = int(parts[3])
+        except ValueError:
+            return
+        if not (0 <= index < len(COUNTRIES)):
+            return
+        spec = make_zone_spec(index)
+        if not zone_available(spec):
+            await bot.send_message(chat.id, TZDATA_MISSING_TEXT.format(name=spec.get("label", "")),
+                                   reply_markup=country_keyboard(f"ch:zc:{cid}"))
+            return
+        store.set_tz(cid, spec)             # وقت النوم يتبع نفس الدولة تلقائياً (get_sleep_tz يقرأ الإعداد)
+        schedule_daily(context.application, cid)
+        schedule_fast(context.application, cid)
+        text, markup = channel_panel(cid)
+        await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
         return
     if action in ("slp", "slx"):
         store.set_sleep(cid, action == "slp", store.get_sleep_tz(cid) or 3)
