@@ -3277,7 +3277,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = query.data or ""
     bot = context.bot
-    if data.startswith("ch:"):   # أزرار إعدادات القنوات: من الخاص، ولمالك القناة وحده
+    if data.startswith("ch:"):   # أزرار إعدادات القنوات: من الخاص، لصاحب القناة أو مشرف فيها
         await channel_button(update, context, data)
         return
     if data.startswith("perm:"):  # أزرار تنبيه الصلاحيات: من الخاص، وللمرسَل إليه وحده
@@ -4130,7 +4130,7 @@ async def cmd_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data):
-    """أزرار إعدادات القنوات (ch:...) — من الخاص فقط، ولمالك القناة وحده."""
+    """أزرار إعدادات القنوات (ch:...) — من الخاص فقط، لصاحب القناة أو مشرف فيها (can_manage_channel)."""
     query = update.callback_query
     user, chat = update.effective_user, update.effective_chat
     bot = context.bot
