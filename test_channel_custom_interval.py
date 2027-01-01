@@ -810,5 +810,59 @@ class SleepCountryDstTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase)
         self.assertNotIn("zone", spec)
 
 
+class OwnerIdTest(unittest.TestCase):
+    """لا معرّف مالك مضمّن في الكود: البيئة وحدها تحدّده، وبلا قيمة يرفض البوت الإقلاع."""
+
+    def test_parse_returns_none_without_the_variable(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AZKAR_OWNER_ID", None)
+            self.assertIsNone(bot._parse_owner_id())
+
+    def test_parse_accepts_a_number(self):
+        with patch.dict(os.environ, {"AZKAR_OWNER_ID": "123456789"}):
+            self.assertEqual(bot._parse_owner_id(), 123456789)
+
+    def test_parse_rejects_blank_and_junk(self):
+        for raw in ("", "   ", "abc", "0", "-5", "12 34"):
+            with patch.dict(os.environ, {"AZKAR_OWNER_ID": raw}):
+                self.assertIsNone(bot._parse_owner_id(), raw)
+
+    def test_startup_refuses_without_the_variable_and_says_why(self):
+        with patch.object(bot, "OWNER_ID", None):
+            with self.assertRaises(bot.OwnerIdMissing) as ctx:
+                bot.require_owner_id()
+        message = str(ctx.exception)
+        self.assertIn("AZKAR_OWNER_ID", message)
+        self.assertIn("لا توجد قيمة افتراضية", message)
+
+    def test_startup_works_with_the_variable(self):
+        with patch.object(bot, "OWNER_ID", 123456789):
+            self.assertEqual(bot.require_owner_id(), 123456789)
+
+    def test_main_exits_with_a_clear_message_when_the_id_is_missing(self):
+        """main() يجب أن يخرج بالرمز 1 ورسالة واضحة قبل بناء التطبيق."""
+        import contextlib
+        import io
+        printed = io.StringIO()
+        with patch.object(bot, "OWNER_ID", None), \
+                patch.object(bot, "BOT_TOKEN", "123:abc"), \
+                patch.object(bot.sys, "argv", ["azkar_bot11.py"]), \
+                contextlib.redirect_stdout(printed):
+            with self.assertRaises(SystemExit) as ctx:
+                bot.main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("AZKAR_OWNER_ID", printed.getvalue())
+
+    def test_no_real_id_is_left_in_the_repository_files(self):
+        import pathlib
+        needle = "6515138" + "056"          # مبني من جزأين حتى لا يظهر المعرّف في هذا الملف نفسه
+        root = pathlib.Path(__file__).parent
+        hits = [p.name for p in sorted(root.glob("*.py")) if needle in p.read_text(encoding="utf-8")]
+        env = root / ".env.example"
+        if env.exists() and needle in env.read_text(encoding="utf-8"):
+            hits.append(env.name)
+        self.assertEqual(hits, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

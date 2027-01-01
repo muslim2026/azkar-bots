@@ -95,14 +95,31 @@ CONTENT_FILE = os.path.join(DATA_DIR, "azkar_daily_content.json")
 
 # المالك: معرّفه الرقمي في تيليجرام (يمكن تغييره بالمتغير AZKAR_OWNER_ID). لوحة /owner وكل أزرارها له وحده في الخاص.
 def _parse_owner_id():
+    """معرّف المالك من AZKAR_OWNER_ID وحده. لا قيمة مضمّنة في الكود: بلا المتغير لا معرّف."""
     raw = os.environ.get("AZKAR_OWNER_ID", "").strip()
+    if not raw:
+        return None
     try:
-        return int(raw) if raw else 6515138056
+        value = int(raw)
     except ValueError:
-        return 6515138056
+        return None
+    return value if value > 0 else None
 
 
 OWNER_ID = _parse_owner_id()
+
+
+class OwnerIdMissing(RuntimeError):
+    """يُرفع عند الإقلاع إن لم يُضبط معرّف المالك في البيئة."""
+
+
+def require_owner_id():
+    """يرفض الإقلاع بلا معرّف مالك صريح في AZKAR_OWNER_ID بدل استعمال قيمة مضمّنة."""
+    if OWNER_ID is None:
+        raise OwnerIdMissing(
+            "لا يمكن تشغيل البوت بلا معرّف المالك: اضبط المتغير AZKAR_OWNER_ID بمعرّف حسابك في تيليجرام "
+            "(رقم مثل 123456789) في بيئة التشغيل ثم أعد التشغيل. لا توجد قيمة افتراضية داخل الكود.")
+    return OWNER_ID
 OWNER_FILE = os.path.join(DATA_DIR, "owner_settings.json")      # صورة البداية والتسجيلات ونص البداية المعدّل
 INBOX_FILE = os.path.join(DATA_DIR, "user_messages.json")        # رسائل المستخدمين إلى المالك (آخر 200)
 OWNER_BACKUP_DIR = os.path.join(DATA_DIR, "owner_backups")      # نسخ سابقة من ملفات المالك والمحتوى
@@ -5582,6 +5599,12 @@ def main():
         path = store.backup_now()
         print("✅ نسخة جديدة:" if path else "ℹ️ لا حاجة لنسخة جديدة (لم تتغير البيانات أو السجل فارغ).", path or "")
         sys.exit(0)
+    try:
+        require_owner_id()
+    except OwnerIdMissing as exc:
+        print(f"⚠️  {exc}")
+        sys.exit(1)
+
     if not BOT_TOKEN or ":" not in BOT_TOKEN:
         print("⚠️  توكن البوت غير مضبوط.")
         print("1) احصل على التوكن من @BotFather في تلجرام.")
