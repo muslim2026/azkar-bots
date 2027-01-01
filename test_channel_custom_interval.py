@@ -774,5 +774,41 @@ class SleepWindowEvaluationTest(StoreIsolationMixin, unittest.TestCase):
         self.assertNotIn("متوقف", morning)
 
 
+class SleepCountryDstTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
+    """اختيار دولة من لوحة النوم يحفظ المنطقة كاملة فتتبع تبديلها الموسمي، لا فرقاً مثبتاً."""
+
+    async def test_egypt_is_stored_as_a_zone_not_a_fixed_offset(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        egypt = next(i for i, (name, _, _) in enumerate(bot.COUNTRIES) if "مصر" in name)
+        await press(FakeContext(), f"ch:slzc:{CHANNEL_A}:{egypt}")
+        spec = bot.store.get_tz_spec(CHANNEL_A, "sleep")
+        self.assertEqual(spec.get("zone"), "Africa/Cairo")
+        self.assertNotIn("gmt_minutes", spec)
+        self.assertIn("مصر", bot.store.get_sleep_label(CHANNEL_A))
+
+    async def test_window_follows_cairo_summer_and_winter(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        egypt = next(i for i, (name, _, _) in enumerate(bot.COUNTRIES) if "مصر" in name)
+        await press(FakeContext(), f"ch:slzc:{CHANNEL_A}:{egypt}")
+        bot.store.set_sleep_window(CHANNEL_A, (23, 0), (6, 0))
+        winter = datetime(2027, 1, 15, 20, 0, tzinfo=timezone.utc)   # القاهرة +2 = 22:00 خارج النافذة
+        summer = datetime(2027, 7, 15, 20, 0, tzinfo=timezone.utc)   # القاهرة +3 = 23:00 داخل النافذة
+        self.assertFalse(bot.sleep_active(CHANNEL_A, winter))
+        self.assertTrue(bot.sleep_active(CHANNEL_A, summer))
+        # ولو ثُبّت الفرق عند +2 لكان الصيف أيضاً 22:00 أي False
+        self.assertEqual(bot.sleep_active(CHANNEL_A, datetime(2027, 1, 15, 22, 0, tzinfo=timezone.utc)), True)
+
+    async def test_manual_gmt_still_works_after_the_change(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        context = FakeContext()
+        pending_state(context, what="chgmt", cid=CHANNEL_A, ctx="sleep")
+        update = make_update("+7")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=True)):
+            await bot.handle_typed_time(update, context)
+        spec = bot.store.get_tz_spec(CHANNEL_A, "sleep")
+        self.assertEqual(spec.get("gmt_minutes"), 420)
+        self.assertNotIn("zone", spec)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
