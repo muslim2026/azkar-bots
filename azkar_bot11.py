@@ -861,8 +861,16 @@ class ChatStore:
             self.save()
 
     def get_tz_spec(self, chat_id, prefer="daily"):
-        """إعداد التوقيت: الحديث (tz) أولاً، ثم القديم (فرق صحيح بالساعات) حسب الأولوية."""
+        """إعداد التوقيت: منطقة النوم الصريحة أولاً عند طلبها، ثم الحديث (tz)، ثم القديم (فرق بالساعات)."""
         info = self.chats.get(self.key(chat_id), {})
+        if prefer == "sleep" and info.get("sleep_explicit") and info.get("sleep_tz") is not None:
+            try:
+                minutes = int(round(float(info["sleep_tz"]) * 60))
+            except (TypeError, ValueError):
+                minutes = None
+            if minutes is not None:
+                return {"gmt_minutes": minutes,
+                        "label": info.get("sleep_label") or fmt_gmt_minutes(minutes)}
         if isinstance(info.get("tz"), dict):
             return info["tz"]
         legacy = []
@@ -1073,7 +1081,6 @@ class ChatStore:
             if isinstance(per, dict):
                 per[kind] = bool(on)
                 self.save()
-            self.save()
 
     def daily_media(self, chat_id):
         """التسجيل/الصورة مع أذكار الصباح والمساء: مفعّل تلقائياً لكل المحادثات حتى يلغيه صاحبها يدوياً."""
@@ -1823,7 +1830,7 @@ def interval_menu_keyboard():
 def daily_menu_keyboard(chat_id):
     rows = []
     for kind, (_, title, icon) in DAILY_KINDS.items():
-        state = daily_time_line(chat_id, kind)   # نفس سطر القناة: يتعامل مع «بعد أذان العصر» بلا None
+        state = daily_time_line(chat_id, kind, off_text="غير مفعّل")   # نفس السطر، بلغة الخاص
         rows.append([InlineKeyboardButton(f"{icon} {title}: {state}", callback_data=f"dz:{kind}:menu")])
     media_on = store.daily_media(chat_id)
     rows.append([InlineKeyboardButton("🎧🖼️ الصورة والتسجيل مع الأذكار: " + ("مفعّلان (اضغط للإلغاء)" if media_on else "ملغيان (اضغط للتفعيل)"),
@@ -4422,14 +4429,14 @@ def channel_sleep_panel(cid):
     return text, InlineKeyboardMarkup(rows)
 
 
-def daily_time_line(cid, kind):
-    """سطر وقت الصباح أو المساء في قناة: «مفعّل 07:00» أو «بعد أذان العصر بساعة» أو «متوقف»."""
+def daily_time_line(cid, kind, off_text="متوقف"):
+    """سطر وقت الصباح أو المساء: «مفعّل 07:00» أو «بعد أذان العصر بساعة» أو نص التوقف (يختلف بين القناة والخاص)."""
     cfg = store.get_daily(cid, kind)
     if cfg["on"] and cfg.get("asr"):
         return "مفعّل بعد أذان العصر بساعة"
     if cfg["on"] and cfg["time"]:
         return f"مفعّل {cfg['time']}"
-    return "متوقف"
+    return off_text
 
 
 def fast_state_text(cid):
