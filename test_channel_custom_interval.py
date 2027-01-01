@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -736,6 +737,41 @@ class PrivateMenusAsrTest(StoreIsolationMixin, unittest.TestCase):
         self.assertEqual(bot.fast_kind_line(PRIVATE_CHAT, "f"), "غير مفعّل")
         for label in labels(bot.fast_menu_keyboard(PRIVATE_CHAT)):
             self.assertNotIn("None", label)
+
+
+class SleepWindowEvaluationTest(StoreIsolationMixin, unittest.TestCase):
+    """النافذة تُقيَّم بالتوقيت الصريح للنوم لا بتوقيت دولة القناة."""
+
+    def setUp(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        bot.store.set_tz(CHANNEL_A, {"gmt_minutes": 180, "label": "GMT+3"})   # دولة القناة +3
+        bot.store.set_sleep_zone(CHANNEL_A, 7, "GMT+7")                        # اختيار صريح +7
+        bot.store.set_sleep_window(CHANNEL_A, (23, 0), (6, 0))
+
+    def test_1900Z_is_inside_the_window_by_the_explicit_zone(self):
+        now = datetime(2027, 1, 1, 19, 0, tzinfo=timezone.utc)
+        self.assertTrue(bot.sleep_active(CHANNEL_A, now))     # 02:00 بـ+7 داخل 23:00-06:00
+        bot.store.clear_sleep_zone(CHANNEL_A)                 # لو رجع إلى دولة القناة (+3 = 22:00)
+        self.assertFalse(bot.sleep_active(CHANNEL_A, now))    # لكانت خارج النافذة
+
+    def test_1700Z_is_inside_the_window_by_the_explicit_zone(self):
+        now = datetime(2027, 1, 1, 17, 0, tzinfo=timezone.utc)
+        self.assertTrue(bot.sleep_active(CHANNEL_A, now))     # 00:00 بـ+7 داخل 23:00-06:00
+        bot.store.clear_sleep_zone(CHANNEL_A)                 # ولو قرأ الدولة (+3 = 20:00)
+        self.assertFalse(bot.sleep_active(CHANNEL_A, now))
+
+    def test_the_zone_used_is_the_explicit_one(self):
+        spec = bot.store.get_tz_spec(CHANNEL_A, "sleep")
+        self.assertEqual(spec["gmt_minutes"], 420)            # 7 ساعات
+        self.assertEqual(spec["label"], "GMT+7")
+        self.assertEqual(bot.store.get_tz_spec(CHANNEL_A, "daily")["gmt_minutes"], 180)   # الدولة كما هي
+
+    def test_private_daily_menu_keeps_its_own_wording(self):
+        bot.store.register(PRIVATE_CHAT, "مستخدم اختبار", "private")
+        bot.store.set_daily(PRIVATE_CHAT, "s", on=False)
+        morning = [x for x in labels(bot.daily_menu_keyboard(PRIVATE_CHAT)) if "الصباح" in x][0]
+        self.assertIn("غير مفعّل", morning)
+        self.assertNotIn("متوقف", morning)
 
 
 if __name__ == "__main__":
