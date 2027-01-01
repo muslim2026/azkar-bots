@@ -234,8 +234,15 @@ SLEEP_ON_TEXT = (
     "✅ تم تفعيل وقت النوم ({label}).\n"
     "سيتوقف التذكير تلقائياً {window} بتوقيتك، ثم يستأنف بعدها من تلقاء نفسه."
 )
-INTERVAL_MENU_TEXT = "⏱️ مدة التذكير: {current}.\nاختر مدة جاهزة أو اكتب عدد الدقائق بنفسك (من 1 فما فوق، والافتراضي 5):"
-ASK_INTERVAL_TEXT = "✍️ اكتب عدد الدقائق (رقم من 1 فما فوق)، مثل 7 أو 45."
+INTERVAL_MENU_TEXT = "⏱️ مدة التذكير: {current}.\nاختر مدة جاهزة أو اكتب عدد الدقائق بنفسك (رقم صحيح من 1 إلى 100000، والافتراضي 5):"
+ASK_INTERVAL_TEXT = "✍️ اكتب عدد الدقائق (رقم صحيح من 1 إلى 100000)، مثل 7 أو 45."
+# إعدادات القناة: وقت مخصص مثل الخاص، بنفس الحدود (1 إلى MAX_INTERVAL_MINUTES) وبنفس نص الرفض
+CHANNEL_INTERVAL_ASK_TEXT = (
+    "✍️ اكتب عدد الدقائق لمدة التذكير في قناة «{title}»: رقم صحيح من 1 إلى 100000، مثل 7 أو 45 أو 1440."
+)
+INTERVAL_BAD_TEXT = (
+    "العدد غير صحيح. اكتب رقماً صحيحاً من 1 إلى 100000 بلا حروف ولا رموز، مثل 7 أو 45. لم أغيّر المدة."
+)
 ASK_GMT_TEXT = "✍️ اكتب فرق GMT، مثل +3 أو -5 أو +5:30."
 ASK_WINDOW_TEXT = "✍️ اكتب ساعتي النوم: من أي ساعة إلى أي ساعة (بنظام 24 ساعة)، مثل: 22 6 أو 23:30 5:30."
 SLEEP_OFF_TEXT = "✅ تم تعطيل وقت النوم — سيعود التذكير إلى العمل في كل الأوقات."
@@ -1487,7 +1494,7 @@ def cancel_scheduled(application, chat_id):
 
 
 def schedule_for_chat(application, chat_id, replace=False):
-    """جدولة التذكير لهذه المحادثة حسب النمط والمدة المحفوظة له (5 أو 10 أو 30 دقيقة)."""
+    """جدولة التذكير لهذه المحادثة حسب النمط والمدة المحفوظة له (أي مدة من 1 إلى 100000 دقيقة)."""
     name = str(chat_id)
     if not replace and application.job_queue.get_jobs_by_name(name):
         return
@@ -4310,6 +4317,7 @@ def channel_interval_markup(cid, index):
     """مدد التكرار للذكر المختار في قناة (مع رجوع إلى شاشة القناة)."""
     rows = [[InlineKeyboardButton(interval_phrase(m), callback_data=f"ch:iki:{cid}:{index}:{m}")]
             for m in INTERVAL_CHOICES]
+    rows.append([InlineKeyboardButton("مدة أخرى ✍️", callback_data=f"ch:ikic:{cid}:{index}")])
     rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
     return InlineKeyboardMarkup(rows)
 
@@ -4378,16 +4386,24 @@ def fast_state_text(cid):
     return ("مفعّل " + "، ".join(sorted(set(times)))) if times else "متوقف"
 
 
+def channel_title(cid):
+    """اسم القناة كما يُعرض في الرسائل: من سجل القنوات، أو تسمية واضحة بمعرّفها إن لم تُسجَّل بعد."""
+    info = channels_registry().get(str(cid), {})
+    title = (info.get("title") or "").strip()
+    if title:
+        return title
+    return f"قناة بمعرّف {cid}"
+
+
 def channel_panel(cid):
     """نص ولوحة إعدادات قناة واحدة (من الخاص)."""
-    info = channels_registry().get(str(cid), {})
-    title = info.get("title") or chat_label(cid)
+    title = channel_title(cid)
     paused = store.is_paused(cid)
     ds = store.get_daily(cid, "s")
     dm = store.get_daily(cid, "m")
     text = (
         f"⚙️ إعدادات القناة: {title}\n"
-        f"• المدة: كل {store.get_interval(cid)} دقيقة\n"
+        f"• المدة: {interval_phrase(store.get_interval(cid))}\n"
         f"• النوع: {channel_mode_text(cid)}\n"
         f"• التذكير: {'موقوف مؤقتاً' if paused else 'يعمل'}\n"
         f"• الدولة: {channel_tz_text(cid)}\n"
@@ -4399,6 +4415,7 @@ def channel_panel(cid):
     rows = [
         [InlineKeyboardButton("▶️ استئناف التذكير" if paused else "⏸️ إيقاف مؤقت", callback_data=f"ch:pz:{cid}")],
         [InlineKeyboardButton(f"{m} دقيقة", callback_data=f"ch:in:{cid}:{m}") for m in INTERVAL_CHOICES],
+        [InlineKeyboardButton("وقت مخصص ✍️", callback_data=f"ch:inc:{cid}")],
         [InlineKeyboardButton("وضع الجمعة", callback_data=f"ch:md:{cid}:j"),
          InlineKeyboardButton("الوضع العادي", callback_data=f"ch:md:{cid}:n")],
         [InlineKeyboardButton("اختيار ذكر محدد", callback_data=f"ch:ik:{cid}"),
@@ -4498,6 +4515,20 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         text, markup = channel_panel(cid)
         await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
         return
+    if action == "inc":                    # وقت مخصص للقناة: نطلب من المالك/المشرف كتابة عدد الدقائق في الخاص
+        await ask_typed(chat, context, update.effective_user, "chinterval",
+                        CHANNEL_INTERVAL_ASK_TEXT.format(title=channel_title(cid)), cid=cid)
+        return
+    if action == "ikic" and len(parts) > 3:  # وقت مخصص للذكر المختار في القناة (مثل «مدة أخرى» في الخاص)
+        try:
+            index = int(parts[3])
+        except ValueError:
+            return
+        if not (0 <= index < len(ADHKAR)):
+            return
+        await ask_typed(chat, context, update.effective_user, "chikinterval",
+                        CHANNEL_INTERVAL_ASK_TEXT.format(title=channel_title(cid)), cid=cid, ik=index)
+        return
     if action == "sl":                      # وقت النوم للقناة
         text, markup = channel_sleep_panel(cid)
         await bot.send_message(chat.id, text, reply_markup=markup)
@@ -4544,8 +4575,11 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         return
     if action == "pz":
         store.set_paused(cid, not store.is_paused(cid))
-    elif action == "in" and len(parts) > 3 and parts[3].isdigit():
-        store.set_interval(cid, int(parts[3]))
+    elif action == "in" and len(parts) > 3:
+        minutes = parse_minutes(parts[3])       # نفس حدود «الوقت المخصص»: 1 إلى 100000 فقط
+        if minutes is None:
+            return                              # قيمة غير صالحة: لا تغيير
+        store.set_interval(cid, minutes)
         schedule_for_chat(context.application, cid, replace=True)
     elif action == "fs":
         turn_on = not store.get_fast(cid, "f")["on"]
@@ -4910,10 +4944,50 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif what == "interval":
         minutes = parse_minutes(message.text)
         if minutes is None:
-            await message.reply_text("العدد غير صحيح. اكتب رقماً صحيحاً من 1 فما فوق، مثل 7.")
+            await message.reply_text(INTERVAL_BAD_TEXT)   # نفس نص الرفض في القناة والخاص
             return True
         pending.pop(pending_key, None)
         await apply_interval(chat, context, minutes, ik=state.get("ik"))
+    elif what == "chinterval":
+        minutes = parse_minutes(message.text)
+        if minutes is None:
+            await message.reply_text(INTERVAL_BAD_TEXT)   # الحالة تبقى: يعيد المحاولة
+            return True
+        cid = state.get("cid")
+        allowed = isinstance(cid, int) and await can_manage_channel(context.bot, cid, user.id)
+        if not allowed:
+            pending.pop(pending_key, None)
+            await message.reply_text("هذه القناة لم تعد تحت إدارتك، لم أغيّر شيئاً.")
+            return True
+        pending.pop(pending_key, None)
+        info = channels_registry().get(str(cid)) or {}
+        store.register(cid, info.get("title") or "", "channel")
+        store.set_interval(cid, minutes)
+        schedule_for_chat(context.application, cid, replace=True)
+        text, markup = channel_panel(cid)
+        await context.bot.send_message(
+            chat.id, f"✅ تم ضبط مدة التذكير في القناة: {interval_phrase(minutes)}.\n{text}", reply_markup=markup)
+    elif what == "chikinterval":
+        minutes = parse_minutes(message.text)
+        if minutes is None:
+            await message.reply_text(INTERVAL_BAD_TEXT)
+            return True
+        cid, index = state.get("cid"), state.get("ik")
+        if not isinstance(cid, int) or not isinstance(index, int) or not (0 <= index < len(ADHKAR)):
+            pending.pop(pending_key, None)
+            await message.reply_text("الذكر المختار لم يعد صالحاً في هذه القناة، لم أغيّر شيئاً. افتح إعدادات القناة واختر الذكر من جديد.")
+            return True
+        if not await can_manage_channel(context.bot, cid, user.id):
+            pending.pop(pending_key, None)
+            await message.reply_text("هذه القناة لم تعد تحت إدارتك، لم أغيّر شيئاً.")
+            return True
+        pending.pop(pending_key, None)
+        info = channels_registry().get(str(cid)) or {}
+        store.register(cid, info.get("title") or "", "channel")
+        store.set_ikhtiyar(cid, index, minutes)
+        schedule_for_chat(context.application, cid, replace=True)
+        text, markup = channel_panel(cid)
+        await context.bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
     elif what == "window":
         window = parse_window(message.text)
         if not window:
