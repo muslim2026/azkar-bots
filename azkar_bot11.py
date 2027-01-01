@@ -234,7 +234,7 @@ SLEEP_ON_TEXT = (
     "✅ تم تفعيل وقت النوم ({label}).\n"
     "سيتوقف التذكير تلقائياً {window} بتوقيتك، ثم يستأنف بعدها من تلقاء نفسه."
 )
-INTERVAL_MENU_TEXT = "⏱️ مدة التذكير: {current}.\nاختر مدة جاهزة أو اكتب عدد الدقائق بنفسك (من 1 فما فوق، والافتراضي 5):"
+INTERVAL_MENU_TEXT = "⏱️ مدة التذكير: {current}.\nاختر مدة جاهزة أو اكتب عدد الدقائق بنفسك (رقم صحيح من 1 إلى 100000، والافتراضي 5):"
 ASK_INTERVAL_TEXT = "✍️ اكتب عدد الدقائق (رقم صحيح من 1 إلى 100000)، مثل 7 أو 45."
 # إعدادات القناة: وقت مخصص مثل الخاص، بنفس الحدود (1 إلى MAX_INTERVAL_MINUTES) وبنفس نص الرفض
 CHANNEL_INTERVAL_ASK_TEXT = (
@@ -4387,9 +4387,12 @@ def fast_state_text(cid):
 
 
 def channel_title(cid):
-    """اسم القناة كما يُعرض في الرسائل: من سجل القنوات، أو معرّفها إن لم يُعرف."""
+    """اسم القناة كما يُعرض في الرسائل: من سجل القنوات، أو تسمية واضحة بمعرّفها إن لم تُسجَّل بعد."""
     info = channels_registry().get(str(cid), {})
-    return info.get("title") or chat_label(cid)
+    title = (info.get("title") or "").strip()
+    if title:
+        return title
+    return f"قناة بمعرّف {cid}"
 
 
 def channel_panel(cid):
@@ -4970,11 +4973,13 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text(INTERVAL_BAD_TEXT)
             return True
         cid, index = state.get("cid"), state.get("ik")
-        ok_index = isinstance(index, int) and 0 <= index < len(ADHKAR)
-        allowed = isinstance(cid, int) and ok_index and await can_manage_channel(context.bot, cid, user.id)
-        if not allowed:
+        if not isinstance(cid, int) or not isinstance(index, int) or not (0 <= index < len(ADHKAR)):
             pending.pop(pending_key, None)
-            await message.reply_text("لم أستطع تطبيق التغيير على القناة، لم أغيّر شيئاً.")
+            await message.reply_text("الذكر المختار لم يعد صالحاً في هذه القناة، لم أغيّر شيئاً. افتح إعدادات القناة واختر الذكر من جديد.")
+            return True
+        if not await can_manage_channel(context.bot, cid, user.id):
+            pending.pop(pending_key, None)
+            await message.reply_text("هذه القناة لم تعد تحت إدارتك، لم أغيّر شيئاً.")
             return True
         pending.pop(pending_key, None)
         info = channels_registry().get(str(cid)) or {}
