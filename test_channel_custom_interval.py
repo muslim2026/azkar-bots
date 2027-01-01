@@ -291,7 +291,7 @@ class TypedChannelIntervalTest(StoreIsolationMixin, unittest.IsolatedAsyncioTest
             "60", state_kwargs={"what": "chikinterval", "cid": CHANNEL_C, "ik": len(bot.ADHKAR) + 5})
         self.assertTrue(handled)
         self.assertEqual(bot.store.get_interval(CHANNEL_C), 5)
-        self.assertIn("لم أستطع تطبيق التغيير", update.effective_message.replies[-1])
+        self.assertIn("الذكر المختار لم يعد صالحاً", update.effective_message.replies[-1])
 
 
 # ------------------------------ 5) زر «وقت مخصص» يفتح الكتابة ------------------------------
@@ -384,10 +384,23 @@ class PromptTextTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIn("قناة الاختبار", text)
         self.assertIn("1 إلى 100000", text)
 
-    def test_rejection_wording_is_shared(self):
-        self.assertEqual(bot.INTERVAL_BAD_TEXT, bot.INTERVAL_BAD_TEXT)
-        self.assertIn("1 إلى 100000", bot.INTERVAL_BAD_TEXT)
-        self.assertIn("لم أغيّر المدة", bot.INTERVAL_BAD_TEXT)
+    async def test_rejection_text_is_used_verbatim_by_both_paths(self):
+        """لا مقارنة شكلية: النص المشترك يذكر الحدين، والمساران يردّان به حرفياً."""
+        self.assertIn("1", bot.INTERVAL_BAD_TEXT)
+        self.assertIn("100000", bot.INTERVAL_BAD_TEXT)
+        self.assertNotIn("فما فوق", bot.INTERVAL_BAD_TEXT)
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        context = FakeContext()
+        pending_state(context, what="chinterval", cid=CHANNEL_A)
+        update = make_update("100001")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=True)):
+            await bot.handle_typed_time(update, context)
+        self.assertEqual(update.effective_message.replies[-1], bot.INTERVAL_BAD_TEXT)
+        context2 = FakeContext()
+        pending_state(context2, what="interval")
+        update2 = make_update("100001")
+        await bot.handle_typed_time(update2, context2)
+        self.assertEqual(update2.effective_message.replies[-1], bot.INTERVAL_BAD_TEXT)
 
     async def test_private_and_channel_use_the_same_rejection_text(self):
         bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
@@ -406,6 +419,42 @@ class PromptTextTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
         private_reply = update2.effective_message.replies[-1]
         self.assertEqual(channel_reply, private_reply)
         self.assertEqual(channel_reply, bot.INTERVAL_BAD_TEXT)
+
+
+class LabelsAndMessagesTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
+    """تسمية القناة ورسائل الرفض المميّزة."""
+
+    def test_channel_title_falls_back_to_a_readable_label(self):
+        title = bot.channel_title(CHANNEL_C)
+        self.assertIn(str(CHANNEL_C), title)
+        self.assertNotIn("؟", title)
+
+    async def test_dhikr_index_problem_has_its_own_message(self):
+        bot.store.register(CHANNEL_C, "قناة اختبار", "channel")
+        context = FakeContext()
+        pending_state(context, what="chikinterval", cid=CHANNEL_C, ik=len(bot.ADHKAR) + 3)
+        update = make_update("60")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=True)):
+            await bot.handle_typed_time(update, context)
+        reply = update.effective_message.replies[-1]
+        self.assertIn("الذكر المختار", reply)
+        self.assertNotIn("لم تعد تحت إدارتك", reply)
+        self.assertEqual(bot.store.get_interval(CHANNEL_C), 5)
+
+    async def test_lost_rights_has_the_rights_message(self):
+        bot.store.register(CHANNEL_C, "قناة اختبار", "channel")
+        context = FakeContext()
+        pending_state(context, what="chikinterval", cid=CHANNEL_C, ik=2)
+        update = make_update("60")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=False)):
+            await bot.handle_typed_time(update, context)
+        reply = update.effective_message.replies[-1]
+        self.assertIn("لم تعد تحت إدارتك", reply)
+        self.assertNotIn("الذكر المختار", reply)
+
+    def test_private_interval_menu_states_the_range(self):
+        self.assertIn("1 إلى 100000", bot.INTERVAL_MENU_TEXT)
+        self.assertNotIn("فما فوق", bot.INTERVAL_MENU_TEXT)
 
 
 if __name__ == "__main__":
