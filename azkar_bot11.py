@@ -883,11 +883,31 @@ class ChatStore:
     def get_tzinfo(self, chat_id, prefer="daily"):
         return spec_tzinfo(self.get_tz_spec(chat_id, prefer))
 
+    def set_sleep_zone(self, chat_id, tz_hours, label):
+        """منطقة نوم اختارها صاحبها صراحةً (دولة أو GMT يدوي): تتقدّم على دولة المحادثة حتى تُلغى."""
+        k = self.key(chat_id)
+        if k in self.chats:
+            info = self.chats[k]
+            info["sleep_on"] = True
+            info["sleep_tz"] = tz_hours
+            info["sleep_label"] = label
+            info["sleep_explicit"] = True
+            self.save()
+
+    def clear_sleep_zone(self, chat_id):
+        """إلغاء المنطقة الصريحة: يعود وقت النوم إلى دولة المحادثة."""
+        k = self.key(chat_id)
+        if k in self.chats and self.chats[k].pop("sleep_explicit", None) is not None:
+            self.chats[k].pop("sleep_label", None)
+            self.save()
+
     def get_sleep_tz(self, chat_id):
         """فرق التوقيت الحالي بالساعات إذا كان وقت النوم مفعّلاً، وإلا None."""
         info = self.chats.get(self.key(chat_id), {})
         if not info.get("sleep_on"):
             return None
+        if info.get("sleep_explicit") and info.get("sleep_tz") is not None:
+            return info["sleep_tz"]          # اختيار صريح من شاشة وقت النوم
         spec = self.get_tz_spec(chat_id, "sleep")
         if spec is None:
             return 3   # القيمة القديمة الافتراضية
@@ -910,6 +930,8 @@ class ChatStore:
 
     def get_sleep_label(self, chat_id):
         info = self.chats.get(self.key(chat_id), {})
+        if info.get("sleep_explicit") and info.get("sleep_label"):
+            return info["sleep_label"]       # نفس مصدر get_sleep_tz كي يتفق التأكيد مع التسمية
         if isinstance(info.get("tz"), dict):
             return spec_label(info["tz"])
         if info.get("sleep_label"):
@@ -1034,6 +1056,23 @@ class ChatStore:
         k = self.key(chat_id)
         if k in self.chats:
             self.chats[k].setdefault("fast", {})["images"] = bool(on)
+
+    def fast_images_for(self, chat_id, kind):
+        """صور نوع صيام بعينه: إعداد النوع إن وُجد، وإلا الإعداد العام (كما كان)."""
+        fast = self.chats.get(self.key(chat_id), {}).get("fast", {})
+        per = fast.get("images_by_kind")
+        if isinstance(per, dict) and kind in per:
+            return bool(per[kind])
+        return self.fast_images(chat_id)
+
+    def set_fast_images_for(self, chat_id, kind, on):
+        """مفتاح صور مستقل لكل نوع صيام في القناة."""
+        k = self.key(chat_id)
+        if k in self.chats and kind in FAST_KINDS:
+            per = self.chats[k].setdefault("fast", {}).setdefault("images_by_kind", {})
+            if isinstance(per, dict):
+                per[kind] = bool(on)
+                self.save()
             self.save()
 
     def daily_media(self, chat_id):
@@ -1407,7 +1446,9 @@ async def send_channel_fast(bot, chat_id, kind, target, adj, when):
     """مسار القنوات لتذكير الصيام: الصورة مع نصها، بلا أزرار وبلا أمر مكتوب."""
     text = fast_text_channel(kind, target, adj, when)
     photo = None
-    if kind == "f":
+    if not store.fast_images_for(chat_id, kind):
+        photo = None                          # صور هذا النوع ملغاة: النص وحده
+    elif kind == "f":
         day_key = {0: "f:mon", 3: "f:thu"}.get(target.weekday())
         photo = (owner_store.fast_photo(day_key) if day_key else None) or owner_store.fast_photo(kind)
     else:
@@ -4384,8 +4425,10 @@ def channel_sleep_panel(cid):
 
 
 def daily_time_line(cid, kind):
-    """سطر وقت الصباح أو المساء في قناة: «مفعّل 07:00» أو «متوقف»."""
+    """سطر وقت الصباح أو المساء في قناة: «مفعّل 07:00» أو «بعد أذان العصر بساعة» أو «متوقف»."""
     cfg = store.get_daily(cid, kind)
+    if cfg["on"] and cfg.get("asr"):
+        return "مفعّل بعد أذان العصر بساعة"
     if cfg["on"] and cfg["time"]:
         return f"مفعّل {cfg['time']}"
     return "متوقف"
@@ -4422,8 +4465,8 @@ def channel_panel(cid):
         f"• النوع: {channel_mode_text(cid)}\n"
         f"• التذكير: {'موقوف مؤقتاً' if paused else 'يعمل'}\n"
         f"• الدولة: {channel_tz_text(cid)}\n"
-        f"• الصباح: {'مفعّل ' + ds['time'] if ds['on'] else 'متوقف'}\n"
-        f"• المساء: {'مفعّل ' + dm['time'] if dm['on'] else 'متوقف'}\n"
+        f"• الصباح: {daily_time_line(cid, 's')}\n"
+        f"• المساء: {daily_time_line(cid, 'm')}\n"
         f"• الصيام: {fast_state_text(cid)}\n"
         f"• وقت النوم: {sleep_state_text(cid)}"
     )
@@ -4484,8 +4527,11 @@ def channel_fast_panel(cid):
     adj_txt = {1: "متأخر يوماً", -1: "متقدم يوماً"}.get(adj, "بلا تعديل")
     rows.append([InlineKeyboardButton("◀️ تقديم يوم (أبكر)", callback_data=f"ch:fsa:{cid}:up"),
                  InlineKeyboardButton("تأخير يوم (أبعد) ▶️", callback_data=f"ch:fsa:{cid}:dn")])
-    rows.append([InlineKeyboardButton("🖼️ الصور: " + ("مفعّلة (اضغط للإلغاء)" if store.fast_images(cid) else "ملغاة (اضغط للتفعيل)"),
-                                      callback_data=f"ch:fsi:{cid}")])
+    for kind in FAST_KINDS:
+        on = store.fast_images_for(cid, kind)
+        rows.append([InlineKeyboardButton(
+            f"🖼️ صور {FAST_KINDS[kind][0]}: " + ("مفعّلة (اضغط للإلغاء)" if on else "ملغاة (اضغط للتفعيل)"),
+            callback_data=f"ch:fsik:{cid}:{kind}")])
     rows.append([InlineKeyboardButton("↩️ رجوع إلى إعدادات القناة", callback_data=f"ch:op:{cid}")])
     text = (f"🌙🌕 تذكير الصيام في قناة «{channel_title(cid)}»:\n"
             f"• الاثنين والخميس: {fast_kind_line(cid, 'f')}\n"
@@ -4493,6 +4539,19 @@ def channel_fast_panel(cid):
             f"• تعديل التاريخ: {adj_txt}\n"
             "اضغط النوع لتفعيله أو تعطيله:")
     return text, InlineKeyboardMarkup(rows)
+
+
+async def show_channel_panel(bot, chat_id, cid, prefix="", panel_id=None):
+    """يعرض لوحة القناة: يعدّل رسالة اللوحة نفسها إن عُرفت (فلا تتراكم)، وإلا يرسل واحدة."""
+    text, markup = channel_panel(cid)
+    body = (prefix + "\n" if prefix else "") + text
+    if isinstance(panel_id, int):
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=panel_id, text=body, reply_markup=markup)
+            return
+        except TelegramError:
+            pass
+    await bot.send_message(chat_id, body, reply_markup=markup)
 
 
 async def edit_panel(query, chat_id, text, markup):
@@ -4603,7 +4662,7 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
             await bot.send_message(chat.id, TZDATA_MISSING_TEXT.format(name=spec.get("label", "")),
                                    reply_markup=country_keyboard(f"ch:slzc:{cid}", f"ch:slm:{cid}"))
             return
-        store.set_sleep(cid, True, (spec_offset_minutes(spec) or 0) / 60, spec_label(spec))
+        store.set_sleep_zone(cid, (spec_offset_minutes(spec) or 0) / 60, spec_label(spec))
         text, markup = channel_sleep_panel(cid)
         await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
         return
@@ -4629,7 +4688,16 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         await bot.send_message(chat.id, f"🕒 وقت تذكير {FAST_KINDS[parts[3]][0]}:",
                                reply_markup=channel_fast_time_markup(cid, parts[3]))
         return
-    if action == "fsi":
+    if action == "fsik" and len(parts) > 3 and parts[3] in FAST_KINDS:
+        kind = parts[3]
+        on = not store.fast_images_for(cid, kind)
+        store.set_fast_images_for(cid, kind, on)
+        text, markup = channel_fast_panel(cid)
+        await bot.send_message(
+            chat.id, (f"✅ صور {FAST_KINDS[kind][0]} " + ("مفعّلة." if on else "ملغاة؛ سيصل النص وحده.")) + "\n" + text,
+            reply_markup=markup)
+        return
+    if action == "fsi":                     # الشكل القديم: مفتاح عام واحد
         on = not store.fast_images(cid)
         store.set_fast_images(cid, on)
         text, markup = channel_fast_panel(cid)
@@ -4642,9 +4710,9 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         text, markup = channel_fast_panel(cid)
         await bot.send_message(chat.id, "✅ تم تعديل التاريخ.\n" + text, reply_markup=markup)
         return
-    if action == "op":
+    if action == "op":                      # الرجوع يعدّل الرسالة نفسها فلا تتراكم
         text, markup = channel_panel(cid)
-        await bot.send_message(chat.id, text, reply_markup=markup)
+        await edit_panel(query, chat.id, text, markup)
         return
     if action == "ik":                      # اختيار ذكر محدد للقناة
         await bot.send_message(chat.id, "📖 اختر الذكر الذي يتكرر وحده في هذه القناة:",
@@ -4674,7 +4742,8 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         return
     if action == "inc":                    # وقت مخصص للقناة: نطلب من المالك/المشرف كتابة عدد الدقائق في الخاص
         await ask_typed(chat, context, update.effective_user, "chinterval",
-                        CHANNEL_INTERVAL_ASK_TEXT.format(title=channel_title(cid)), cid=cid)
+                        CHANNEL_INTERVAL_ASK_TEXT.format(title=channel_title(cid)), cid=cid,
+                        panel_id=getattr(query.message, "message_id", None))
         return
     if action == "ikic" and len(parts) > 3:  # وقت مخصص للذكر المختار في القناة (مثل «مدة أخرى» في الخاص)
         try:
@@ -4684,7 +4753,8 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
         if not (0 <= index < len(ADHKAR)):
             return
         await ask_typed(chat, context, update.effective_user, "chikinterval",
-                        CHANNEL_INTERVAL_ASK_TEXT.format(title=channel_title(cid)), cid=cid, ik=index)
+                        CHANNEL_INTERVAL_ASK_TEXT.format(title=channel_title(cid)), cid=cid, ik=index,
+                        panel_id=getattr(query.message, "message_id", None))
         return
     if action == "sl":                      # وقت النوم للقناة
         text, markup = channel_sleep_panel(cid)
@@ -4709,7 +4779,8 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
             await bot.send_message(chat.id, TZDATA_MISSING_TEXT.format(name=spec.get("label", "")),
                                    reply_markup=country_keyboard(f"ch:zc:{cid}", f"ch:zm:{cid}"))
             return
-        store.set_tz(cid, spec)             # وقت النوم يتبع نفس الدولة تلقائياً (get_sleep_tz يقرأ الإعداد)
+        store.set_tz(cid, spec)             # وقت النوم يتبع نفس الدولة تلقائياً
+        store.clear_sleep_zone(cid)         # إلا إذا كان صاحبه اختار منطقة نوم صريحة سابقاً: تُلغى هنا
         schedule_daily(context.application, cid)
         schedule_fast(context.application, cid)
         text, markup = channel_panel(cid)
@@ -5124,9 +5195,9 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
         store.register(cid, info.get("title") or "", "channel")
         store.set_interval(cid, minutes)
         schedule_for_chat(context.application, cid, replace=True)
-        text, markup = channel_panel(cid)
-        await context.bot.send_message(
-            chat.id, f"✅ تم ضبط مدة التذكير في القناة: {interval_phrase(minutes)}.\n{text}", reply_markup=markup)
+        await show_channel_panel(context.bot, chat.id, cid,
+                                 f"✅ تم ضبط مدة التذكير في القناة: {interval_phrase(minutes)}.",
+                                 panel_id=state.get("panel_id"))
     elif what == "chikinterval":
         minutes = parse_minutes(message.text)
         if minutes is None:
@@ -5146,8 +5217,7 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
         store.register(cid, info.get("title") or "", "channel")
         store.set_ikhtiyar(cid, index, minutes)
         schedule_for_chat(context.application, cid, replace=True)
-        text, markup = channel_panel(cid)
-        await context.bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
+        await show_channel_panel(context.bot, chat.id, cid, "✅ تم.", panel_id=state.get("panel_id"))
     elif what == "chwindow":                 # ساعات نوم مخصصة لقناة
         window = parse_window(message.text)
         if not window:
@@ -5160,7 +5230,8 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return True
         pending.pop(pending_key, None)
         store.set_sleep_window(cid, *window)
-        store.set_sleep(cid, True, store.get_sleep_tz(cid) or 3, store.get_sleep_label(cid))
+        if store.get_sleep_tz(cid) is None:
+            store.set_sleep_zone(cid, 3, sleep_tz_label(3))   # لا منطقة بعد: افتراضي مكة حتى يختار
         text, markup = channel_sleep_panel(cid)
         await context.bot.send_message(chat.id, f"✅ ساعات النوم: {sleep_window_text(cid)}.\n" + text, reply_markup=markup)
     elif what == "chgmt":                    # GMT يدوي لقناة (وقت النوم أو دولة القناة)
@@ -5176,15 +5247,21 @@ async def handle_typed_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pending.pop(pending_key, None)
         spec = {"gmt_minutes": minutes, "label": fmt_gmt_minutes(minutes)}
         if state.get("ctx") == "sleep":
-            store.set_sleep(cid, True, minutes / 60, spec["label"])
+            store.set_sleep_zone(cid, minutes / 60, spec["label"])
             text, markup = channel_sleep_panel(cid)
             await context.bot.send_message(chat.id, f"✅ وقت النوم على {spec['label']}.\n" + text, reply_markup=markup)
         else:
             store.set_tz(cid, spec)
+            note = ""
+            if store.get_daily(cid, "m")["asr"] and not capital_for_spec(spec):
+                # «بعد أذان العصر» يحتاج عاصمة من القائمة؛ مع GMT يدوي نضع وقتاً صريحاً ونُعلن ذلك
+                store.set_daily(cid, "m", asr=False, time_str=DEFAULT_DAILY_TIMES["m"])
+                note = (f"⚠️ أذكار المساء كانت «بعد أذان العصر بساعة»، ولا يمكن حساب العصر بـGMT يدوي، "
+                        f"فصارت {DEFAULT_DAILY_TIMES['m']}. غيّرها من «وقت المساء» إن أردت.\n")
             schedule_daily(context.application, cid)
             schedule_fast(context.application, cid)
             text, markup = channel_panel(cid)
-            await context.bot.send_message(chat.id, f"✅ دولة القناة على {spec['label']}.\n" + text, reply_markup=markup)
+            await context.bot.send_message(chat.id, note + f"✅ دولة القناة على {spec['label']}.\n" + text, reply_markup=markup)
     elif what == "window":
         window = parse_window(message.text)
         if not window:
