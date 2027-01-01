@@ -86,10 +86,13 @@ CONTENT_FILE = os.path.join(DATA_DIR, "azkar_daily_content.json")
 # المالك: معرّفه الرقمي في تيليجرام (يمكن تغييره بالمتغير AZKAR_OWNER_ID). لوحة /owner وكل أزرارها له وحده في الخاص.
 def _parse_owner_id():
     raw = os.environ.get("AZKAR_OWNER_ID", "").strip()
+    if not raw:
+        return None
     try:
-        return int(raw) if raw else 0
+        value = int(raw)
     except ValueError:
-        return 0
+        return None
+    return value if value > 0 else None
 
 
 OWNER_ID = _parse_owner_id()
