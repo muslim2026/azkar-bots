@@ -863,14 +863,18 @@ class ChatStore:
     def get_tz_spec(self, chat_id, prefer="daily"):
         """إعداد التوقيت: منطقة النوم الصريحة أولاً عند طلبها، ثم الحديث (tz)، ثم القديم (فرق بالساعات)."""
         info = self.chats.get(self.key(chat_id), {})
-        if prefer == "sleep" and info.get("sleep_explicit") and info.get("sleep_tz") is not None:
-            try:
-                minutes = int(round(float(info["sleep_tz"]) * 60))
-            except (TypeError, ValueError):
-                minutes = None
-            if minutes is not None:
-                return {"gmt_minutes": minutes,
-                        "label": info.get("sleep_label") or fmt_gmt_minutes(minutes)}
+        if prefer == "sleep" and info.get("sleep_explicit"):
+            zone = info.get("sleep_zone")
+            if isinstance(zone, dict) and zone.get("zone"):
+                return dict(zone)                # منطقة كاملة: تتبع التبديل الموسمي
+            if info.get("sleep_tz") is not None:
+                try:
+                    minutes = int(round(float(info["sleep_tz"]) * 60))
+                except (TypeError, ValueError):
+                    minutes = None
+                if minutes is not None:
+                    return {"gmt_minutes": minutes,
+                            "label": info.get("sleep_label") or fmt_gmt_minutes(minutes)}
         if isinstance(info.get("tz"), dict):
             return info["tz"]
         legacy = []
@@ -891,22 +895,34 @@ class ChatStore:
     def get_tzinfo(self, chat_id, prefer="daily"):
         return spec_tzinfo(self.get_tz_spec(chat_id, prefer))
 
-    def set_sleep_zone(self, chat_id, tz_hours, label):
-        """منطقة نوم اختارها صاحبها صراحةً (دولة أو GMT يدوي): تتقدّم على دولة المحادثة حتى تُلغى."""
+    def set_sleep_zone(self, chat_id, spec, label=None):
+        """منطقة نوم اختارها صاحبها صراحةً: spec منطقة كاملة (dict) أو عدد ساعات (GMT يدوي).
+        المنطقة الكاملة تُحفظ كما هي في sleep_zone لتتبع التبديل الموسمي بدل تثبيت فرق."""
         k = self.key(chat_id)
-        if k in self.chats:
-            info = self.chats[k]
-            info["sleep_on"] = True
-            info["sleep_tz"] = tz_hours
-            info["sleep_label"] = label
-            info["sleep_explicit"] = True
-            self.save()
+        if k not in self.chats:
+            return
+        info = self.chats[k]
+        if isinstance(spec, dict):
+            info["sleep_zone"] = dict(spec)
+            off = spec_offset_minutes(spec)
+            if off is not None:
+                info["sleep_tz"] = off / 60
+            info["sleep_label"] = spec_label(spec) or label or info.get("sleep_label")
+        else:
+            info.pop("sleep_zone", None)
+            info["sleep_tz"] = spec
+            if label:
+                info["sleep_label"] = label
+        info["sleep_on"] = True
+        info["sleep_explicit"] = True
+        self.save()
 
     def clear_sleep_zone(self, chat_id):
         """إلغاء المنطقة الصريحة: يعود وقت النوم إلى دولة المحادثة."""
         k = self.key(chat_id)
         if k in self.chats and self.chats[k].pop("sleep_explicit", None) is not None:
             self.chats[k].pop("sleep_label", None)
+            self.chats[k].pop("sleep_zone", None)
             self.save()
 
     def get_sleep_tz(self, chat_id):
@@ -914,8 +930,6 @@ class ChatStore:
         info = self.chats.get(self.key(chat_id), {})
         if not info.get("sleep_on"):
             return None
-        if info.get("sleep_explicit") and info.get("sleep_tz") is not None:
-            return info["sleep_tz"]          # اختيار صريح من شاشة وقت النوم
         spec = self.get_tz_spec(chat_id, "sleep")
         if spec is None:
             return 3   # القيمة القديمة الافتراضية
@@ -938,8 +952,11 @@ class ChatStore:
 
     def get_sleep_label(self, chat_id):
         info = self.chats.get(self.key(chat_id), {})
-        if info.get("sleep_explicit") and info.get("sleep_label"):
-            return info["sleep_label"]       # نفس مصدر get_sleep_tz كي يتفق التأكيد مع التسمية
+        if info.get("sleep_explicit"):
+            spec = self.get_tz_spec(chat_id, "sleep")
+            label = (spec_label(spec) if isinstance(spec, dict) else None) or info.get("sleep_label")
+            if label:
+                return label                 # نفس مصدر get_sleep_tz كي يتفق التأكيد مع التسمية
         if isinstance(info.get("tz"), dict):
             return spec_label(info["tz"])
         if info.get("sleep_label"):
@@ -4669,7 +4686,7 @@ async def channel_button(update: Update, context: ContextTypes.DEFAULT_TYPE, dat
             await bot.send_message(chat.id, TZDATA_MISSING_TEXT.format(name=spec.get("label", "")),
                                    reply_markup=country_keyboard(f"ch:slzc:{cid}", f"ch:slm:{cid}"))
             return
-        store.set_sleep_zone(cid, (spec_offset_minutes(spec) or 0) / 60, spec_label(spec))
+        store.set_sleep_zone(cid, spec)
         text, markup = channel_sleep_panel(cid)
         await bot.send_message(chat.id, "✅ تم.\n" + text, reply_markup=markup)
         return
