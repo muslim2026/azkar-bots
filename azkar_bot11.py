@@ -1823,8 +1823,7 @@ def interval_menu_keyboard():
 def daily_menu_keyboard(chat_id):
     rows = []
     for kind, (_, title, icon) in DAILY_KINDS.items():
-        cfg = store.get_daily(chat_id, kind)
-        state = f"مفعّل {cfg['time']}" if cfg["on"] else "غير مفعّل"
+        state = daily_time_line(chat_id, kind)   # نفس سطر القناة: يتعامل مع «بعد أذان العصر» بلا None
         rows.append([InlineKeyboardButton(f"{icon} {title}: {state}", callback_data=f"dz:{kind}:menu")])
     media_on = store.daily_media(chat_id)
     rows.append([InlineKeyboardButton("🎧🖼️ الصورة والتسجيل مع الأذكار: " + ("مفعّلان (اضغط للإلغاء)" if media_on else "ملغيان (اضغط للتفعيل)"),
@@ -1835,8 +1834,7 @@ def daily_menu_keyboard(chat_id):
 def fast_menu_keyboard(chat_id):
     rows = []
     for kind, (title, icon) in FAST_KINDS.items():
-        cfg = store.get_fast(chat_id, kind)
-        state = f"مفعّل {cfg['time']}" if cfg["on"] else "غير مفعّل"
+        state = fast_kind_line(chat_id, kind)
         rows.append([InlineKeyboardButton(f"{icon} {title}: {state}", callback_data=f"fs:{kind}:menu")])
     imgs = store.fast_images(chat_id)
     rows.append([InlineKeyboardButton("🖼️ الصور مع التذكير: " + ("مفعّلة (اضغط للإلغاء)" if imgs else "ملغاة (اضغط للتفعيل)"),
@@ -4510,9 +4508,11 @@ def channel_interval_panel(cid):
 
 
 def fast_kind_line(cid, kind):
-    """سطر حالة نوع صيام في قناة: «مفعّل 18:00» أو «غير مفعّل»."""
+    """سطر حالة نوع صيام (خاص أو قناة): «مفعّل 18:00» أو «مفعّل (بلا وقت)» أو «غير مفعّل»."""
     cfg = store.get_fast(cid, kind)
-    return f"مفعّل {cfg['time']}" if cfg["on"] else "غير مفعّل"
+    if not cfg["on"]:
+        return "غير مفعّل"
+    return f"مفعّل {cfg['time']}" if cfg["time"] else "مفعّل (بلا وقت)"
 
 
 def channel_fast_panel(cid):

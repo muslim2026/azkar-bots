@@ -708,5 +708,35 @@ class SleepZoneTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIn("لا يمكن حساب العصر", context.bot.sent[-1]["text"])
 
 
+class PrivateMenusAsrTest(StoreIsolationMixin, unittest.TestCase):
+    """قوائم الخاص نفسها يجب ألا تعرض «مفعّل None» حين يكون المساء «بعد أذان العصر»."""
+
+    def test_private_daily_menu_shows_asr_not_none(self):
+        bot.store.register(PRIVATE_CHAT, "مستخدم اختبار", "private")
+        bot.store.set_daily(PRIVATE_CHAT, "m", on=True, asr=True, time_str=None)
+        markup = bot.daily_menu_keyboard(PRIVATE_CHAT)
+        labels_ = labels(markup)
+        evening = [x for x in labels_ if "المساء" in x][0]
+        self.assertNotIn("None", evening)
+        self.assertIn("بعد أذان العصر", evening)
+
+    def test_private_daily_menu_keeps_a_normal_time(self):
+        bot.store.register(PRIVATE_CHAT, "مستخدم اختبار", "private")
+        bot.store.set_daily(PRIVATE_CHAT, "s", on=True, time_str="06:30", asr=False)
+        markup = bot.daily_menu_keyboard(PRIVATE_CHAT)
+        morning = [x for x in labels(markup) if "الصباح" in x][0]
+        self.assertIn("06:30", morning)
+
+    def test_private_fast_menu_never_shows_none(self):
+        bot.store.register(PRIVATE_CHAT, "مستخدم اختبار", "private")
+        entry = bot.store.chats[bot.store.key(PRIVATE_CHAT)].setdefault("fast", {}).setdefault("f", {})
+        entry["on"] = True
+        entry["time"] = None                     # حالة نظرية: مفعّل بلا وقت محفوظ
+        # get_fast يعتبر النوع غير مفعّل ما دام لا وقت صالحاً، فلا يظهر «None» في القائمة
+        self.assertEqual(bot.fast_kind_line(PRIVATE_CHAT, "f"), "غير مفعّل")
+        for label in labels(bot.fast_menu_keyboard(PRIVATE_CHAT)):
+            self.assertNotIn("None", label)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
