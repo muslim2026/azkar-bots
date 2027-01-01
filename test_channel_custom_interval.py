@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 _TMP = tempfile.mkdtemp(prefix="azkar-tests-")
 os.environ["AZKAR_DATA_DIR"] = _TMP          # قبل الاستيراد: كل الكتابة في مجلد مؤقت
@@ -60,6 +60,7 @@ class FakeBot:
     def __init__(self):
         self.sent = []
         self.photos = []
+        self.edits = []
 
     async def send_message(self, chat_id, text, **kwargs):
         self.sent.append({"chat_id": chat_id, "text": text, "markup": kwargs.get("reply_markup")})
@@ -68,6 +69,10 @@ class FakeBot:
     async def send_photo(self, chat_id, photo, caption=None, **kwargs):
         self.photos.append({"chat_id": chat_id, "photo": photo, "caption": caption})
         return SimpleNamespace(message_id=2000 + len(self.photos))
+
+    async def edit_message_text(self, chat_id=None, message_id=None, text="", **kwargs):
+        self.edits.append({"chat_id": chat_id, "message_id": message_id, "text": text,
+                           "markup": kwargs.get("reply_markup")})
 
 
 class FakeApplication:
@@ -503,7 +508,8 @@ class ChannelFastTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"ch:fsk:{CHANNEL_A}:w", callbacks(markup))
         self.assertIn(f"ch:fsm:{CHANNEL_A}:f", callbacks(markup))
         self.assertIn(f"ch:fsa:{CHANNEL_A}:up", callbacks(markup))
-        self.assertIn(f"ch:fsi:{CHANNEL_A}", callbacks(markup))
+        self.assertIn(f"ch:fsik:{CHANNEL_A}:f", callbacks(markup))
+        self.assertIn(f"ch:fsik:{CHANNEL_A}:w", callbacks(markup))
         self.assertIn("الاثنين والخميس", text)
 
     async def test_toggle_changes_only_that_kind(self):
@@ -519,11 +525,24 @@ class ChannelFastTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.store.get_fast(CHANNEL_A, "w")["time"], "19:30")
         self.assertNotEqual(bot.store.get_fast(CHANNEL_A, "f")["time"], "19:30")
 
-    async def test_images_toggle_is_saved(self):
+    async def test_images_are_per_kind(self):
         bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
-        before = bot.store.fast_images(CHANNEL_A)
-        await press(FakeContext(), f"ch:fsi:{CHANNEL_A}")
-        self.assertEqual(bot.store.fast_images(CHANNEL_A), not before)
+        before_w = bot.store.fast_images_for(CHANNEL_A, "w")
+        await press(FakeContext(), f"ch:fsik:{CHANNEL_A}:f")
+        self.assertFalse(bot.store.fast_images_for(CHANNEL_A, "f"))
+        self.assertEqual(bot.store.fast_images_for(CHANNEL_A, "w"), before_w)
+        await press(FakeContext(), f"ch:fsik:{CHANNEL_A}:f")
+        self.assertTrue(bot.store.fast_images_for(CHANNEL_A, "f"))
+
+    async def test_channel_fast_sends_no_photo_when_that_kind_is_off(self):
+        import datetime as _dt
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        bot.store.set_fast_images_for(CHANNEL_A, "f", False)
+        context = FakeContext()
+        with patch.object(bot, "owner_store", SimpleNamespace(fast_photo=lambda key: {"file_id": "p"})):
+            await bot.send_channel_fast(context.bot, CHANNEL_A, "f", _dt.date(2027, 1, 4), 0, "غداً")
+        self.assertEqual(context.bot.photos, [])
+        self.assertTrue(context.bot.sent)
 
     async def test_day_adjust_stays_within_one_day(self):
         bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
@@ -601,6 +620,92 @@ class LabelsAndMessagesTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCas
     def test_interval_panel_and_ask_text_state_the_range(self):
         self.assertIn("1 إلى 100000", bot.CHANNEL_INTERVAL_ASK_TEXT)
         self.assertIn("{title}", bot.CHANNEL_INTERVAL_ASK_TEXT)
+
+
+class RegressionTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
+    """العيب الحاجز: المساء «بعد أذان العصر» كان يُسقط لوحة القناة (TypeError) فتتعطل بقية الأزرار."""
+
+    async def test_evening_asr_does_not_break_the_panel_or_the_other_buttons(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        context = FakeContext()
+        with patch.object(bot, "capital_for_spec", return_value="Riyadh"), \
+                patch.object(bot, "schedule_daily", new=MagicMock()):
+            await press(context, f"ch:tva:{CHANNEL_A}")
+            self.assertTrue(bot.store.get_daily(CHANNEL_A, "m")["asr"])
+            text, _ = bot.channel_panel(CHANNEL_A)          # كان يسقط هنا
+            self.assertIn("بعد أذان العصر", text)
+            await press(context, f"ch:op:{CHANNEL_A}")      # اللوحة
+            await press(context, f"ch:md:{CHANNEL_A}:j")    # النمط
+            await press(context, f"ch:pz:{CHANNEL_A}")      # الإيقاف
+        self.assertEqual(bot.store.get_mode(CHANNEL_A), bot.MODE_JUM3A)
+        self.assertTrue(bot.store.is_paused(CHANNEL_A))
+        self.assertTrue(context.bot.sent)                   # وصلت تأكيدات، لا سقوط
+
+    async def test_panel_survives_a_restart_while_evening_is_asr(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        bot.store.set_daily(CHANNEL_A, "m", on=True, asr=True, time_str=None)
+        restarted = bot.ChatStore(bot.DATA_FILE, bot.BACKUP_DIR)
+        with patch.object(bot, "store", restarted):
+            text, _ = bot.channel_panel(CHANNEL_A)
+        self.assertIn("بعد أذان العصر", text)
+
+    async def test_back_from_the_interval_screen_edits_the_same_message(self):
+        context = FakeContext()
+        await press(context, f"ch:ip:{CHANNEL_A}")
+        query = await press(context, f"ch:op:{CHANNEL_A}")
+        self.assertEqual(context.bot.sent, [])              # لا رسالة جديدة
+        self.assertEqual(len(query.edits), 1)
+
+    async def test_custom_value_updates_the_panel_message_in_place(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        context = FakeContext()
+        await press(context, f"ch:inc:{CHANNEL_A}")
+        state = context.application.bot_data["await_time"][(PRIVATE_CHAT, USER_ID)]
+        self.assertEqual(state["panel_id"], 1)
+        update = make_update("45")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=True)):
+            await bot.handle_typed_time(update, context)
+        self.assertEqual(bot.store.get_interval(CHANNEL_A), 45)
+        self.assertEqual(context.bot.edits[-1]["message_id"], 1)   # نفس رسالة اللوحة
+        self.assertIn("45", context.bot.edits[-1]["text"])
+
+
+class SleepZoneTest(StoreIsolationMixin, unittest.IsolatedAsyncioTestCase):
+    """«GMT يدوي» في شاشة النوم يجب أن يعمل فعلاً، لا أن يُحفظ ويُتجاهل."""
+
+    async def test_manual_gmt_wins_over_the_channel_country(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        bot.store.set_tz(CHANNEL_A, {"gmt_minutes": 300, "label": "GMT+5"})   # دولة القناة
+        context = FakeContext()
+        pending_state(context, what="chgmt", cid=CHANNEL_A, ctx="sleep")
+        update = make_update("+3")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=True)):
+            await bot.handle_typed_time(update, context)
+        self.assertEqual(bot.store.get_sleep_tz(CHANNEL_A), 3)
+        self.assertIn("+3", bot.store.get_sleep_label(CHANNEL_A))
+        self.assertIn("+3", context.bot.sent[-1]["text"])       # التأكيد يطابق التسمية
+
+    async def test_country_choice_clears_the_explicit_sleep_zone(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        bot.store.set_sleep_zone(CHANNEL_A, 3, "GMT+3")
+        await press(FakeContext(), f"ch:zc:{CHANNEL_A}:0")
+        spec = bot.make_zone_spec(0)
+        self.assertEqual(bot.store.get_sleep_label(CHANNEL_A), bot.spec_label(spec))
+
+    async def test_switching_to_manual_gmt_gives_the_evening_a_real_time(self):
+        bot.store.register(CHANNEL_A, "قناة اختبار", "channel")
+        bot.store.set_daily(CHANNEL_A, "m", on=True, asr=True, time_str=None)
+        context = FakeContext()
+        pending_state(context, what="chgmt", cid=CHANNEL_A)
+        update = make_update("+4")
+        with patch.object(bot, "can_manage_channel", new=AsyncMock(return_value=True)), \
+                patch.object(bot, "schedule_daily", new=MagicMock()), \
+                patch.object(bot, "schedule_fast", new=MagicMock()):
+            await bot.handle_typed_time(update, context)
+        cfg = bot.store.get_daily(CHANNEL_A, "m")
+        self.assertFalse(cfg["asr"])
+        self.assertEqual(cfg["time"], bot.DEFAULT_DAILY_TIMES["m"])
+        self.assertIn("لا يمكن حساب العصر", context.bot.sent[-1]["text"])
 
 
 if __name__ == "__main__":
